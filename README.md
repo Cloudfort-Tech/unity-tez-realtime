@@ -9,7 +9,7 @@ you are meant to read, copy, and adapt.
 ## Before you start
 
 1. A Tez server must be reachable. Set **Host / Port / Auto Join Room** on the
-   `TezManager` component in each scene (default `127.0.0.1:9000`).
+   `TezManager` component in each scene (default `tez.cloudfort.ir`).
 2. Press **Play**. The status line in the top-left shows connection state,
    your peer id, the room, the peer count, and RTT.
 3. To see multiplayer, run **two clients** in the same room: open the project
