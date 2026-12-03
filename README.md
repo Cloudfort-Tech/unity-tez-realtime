@@ -1,64 +1,182 @@
-# Tez "How To" Samples
+# Tez — Realtime Multiplayer SDK for Unity
 
-These scenes teach you how to wire the **Tez realtime service** into your own
-Unity game: how to arrange a scene, and how to mark objects so they are
-synced over the network. This is not the SDK itself — the SDK lives in
-`Assets/TezSDK` and is fully game-agnostic. Everything here is example code
-you are meant to read, copy, and adapt.
+Tez is the CloudFort realtime service client for Unity. It gives a game two
+independent capabilities:
 
-## Before you start
+1. **Room sync over UDP** — low-latency state exchange for small player counts
+   (movement, facing, actions, chat, custom messages) with interpolation, a
+   server-state mirror, and optional client-side prediction.
+2. **Channels over WebSocket** — a pub/sub service for chat, presence and
+   lobby-style events, usable on its own without joining a UDP room.
 
-1. A Tez server must be reachable. Set **Host / Port / Auto Join Room** on the
-   `TezManager` component in each scene (default `tez.cloudfort.ir`).
-2. Press **Play**. The status line in the top-left shows connection state,
-   your peer id, the room, the peer count, and RTT.
-3. To see multiplayer, run **two clients** in the same room: open the project
-   twice, build a player and run it next to the editor, or run any other Tez
-   client (e.g. the Rust `sim-client`).
+The server side is `tez-server` (Rust), hosted at `tez.cloudfort.ir`. One
+project here — the Unity SDK and its runnable samples.
 
-## The one rule of Tez state
+> **فارسی:** راهنمای فارسی در `README.fa.md` همین پوشه است.
 
-The engine continuously syncs **one planar state per peer**: position (x/y),
-velocity, and facing. That means:
+## Contents
 
-| What you want to sync | How |
+- [What is in this repository](#what-is-in-this-repository)
+- [Quick start](#quick-start)
+- [Core concepts](#core-concepts)
+- [Channels](#channels)
+- [Authentication and tokens](#authentication-and-tokens)
+- [Samples](#samples)
+- [Building and running](#building-and-running)
+- [Tests](#tests)
+- [Recent changes](#recent-changes)
+
+## What is in this repository
+
+```
+Assets/
+├── TezSDK/
+│   ├── Runtime/                  # the SDK itself (assembly: TezSDK.Runtime)
+│   │   ├── TezClient.cs          # connection state machine + send APIs
+│   │   ├── TezManager.cs         # MonoBehaviour bootstrap, pumps the client per frame
+│   │   ├── TezClientConfig.cs    # host/port, room, tick options
+│   │   ├── TezEventArgs.cs       # event payloads (peer join/leave, chat, custom…)
+│   │   ├── TezLocalPredictor.cs  # client-side prediction
+│   │   ├── TezWorldMirror.cs     # reconciled mirror of server state
+│   │   ├── TezTokenMinter.cs     # dev-only HMAC handshake tokens
+│   │   ├── Protocol/             # TezCodec, TezMessage, TezWire, TezAckTracker
+│   │   ├── Transports/           # ITezTransport + TezUdpTransport
+│   │   ├── Components/           # TezNetworkObject / Transform / Spawner, ITezMoveInput
+│   │   └── Channels/             # TezChannelsClient / Manager / Config / EventArgs
+│   └── Tests/Editor/             # codec conformance tests
+├── TezSamples/                   # runnable scenes + sample scripts (see Samples)
+└── Settings/                     # URP 2D renderer, InputSystem actions, Build Profiles
+```
+
+There are no third-party native plugins: the SDK only uses
+`UnityEngine` + `System.Net.Sockets` (UDP) and `System.Net.WebSockets`
+(Channels).
+
+## Quick start
+
+1. Open the project in **Unity 6000.5.8f1** (Android, Windows and Web build
+   profiles ship in `Assets/Settings/Build Profiles`).
+2. Put a `TezManager` in the boot scene. Inspector defaults: host
+   `127.0.0.1`, port `9000` — point them at `tez.cloudfort.ir` (or your own
+   `tez-server`) for live play.
+3. Connect and join a room from your game flow:
+
+```csharp
+var client = TezManager.Instance.Client;
+await client.ConnectAsync();
+client.JoinRoom("arena-1");
+```
+
+4. Send per-frame movement as input, and one-shot events as actions/custom
+   messages:
+
+```csharp
+client.SendInput(moveDir, facing);      // every frame, unreliable
+client.SendAction("jump");              // reliable, acked
+client.SendChat("gg");                  // reliable text
+client.SendCustom(myWireBytes);         // your own payload
+```
+
+5. Attach `TezNetworkObject` + `TezNetworkTransform` to the player prefab and a
+   `TezNetworkSpawner` to the scene; remote peers are instantiated and
+   interpolated automatically.
+
+The fastest way to see all of this working is the Beginner sample scenes below.
+
+## Core concepts
+
+**The one rule of Tez state.** Each peer owns exactly one planar state
+(position + facing) that it streams every frame. Everything else — jumps,
+shots, chat — is discrete messages on top. Designing around that single
+authority per peer is what keeps sync simple; the sample README expands this.
+
+**Client state machine.** `TezClient` moves through `Idle → Connecting →
+Connected → JoinedRoom` and raises events for peers joining/leaving and for
+incoming messages. `TezManager` pumps it once per render frame.
+
+**Transport.** `TezUdpTransport` is the default (with a Windows fix for
+ICMP-reset noise on closed peers). The `ITezTransport` seam exists so other
+transports can be swapped in.
+
+**Reliability.** Protocol-level pieces: `TezCodec`/`TezWire` (framing),
+`TezAckTracker` (reliable message acks), `TezWorldMirror` +
+`TezLocalPredictor` (reconciling local prediction against the server's view).
+
+## Channels
+
+`Assets/TezSDK/Runtime/Channels` is a separate WebSocket pub/sub client — it
+does not need the UDP connection or a joined room, so chat/presence can run in
+menus while no match exists.
+
+- Endpoint shape: `wss://tez.cloudfort.ir/v1/channels/ws?key=<game-key>`
+- `TezChannelsManager` is the MonoBehaviour bootstrap; `TezChannelsClient`
+  handles the socket, auto-reconnecting with backoff.
+- Subscribe/publish by channel name; incoming events surface through
+  `TezChannelsEventArgs` (message received, presence changes, connection
+  state).
+
+Channels were the last major feature added to the SDK (see
+[Recent changes](#recent-changes)).
+
+## Authentication and tokens
+
+The UDP handshake carries a short HMAC-SHA256 token with a 48-byte layout that
+matches the `tez-server` Rust Authenticator.
+
+- `TezTokenMinter` computes those tokens locally **for development only** — it
+  embeds the secret in the client.
+- In production the game's own backend mints the token at login and the client
+  only receives the result. Never ship a build with `TezTokenMinter` wired to
+  live credentials.
+
+## Samples
+
+All under `Assets/TezSamples`, each with its own README:
+
+| Scene | What it teaches |
 | --- | --- |
-| The object each player controls (avatar, ship, VR rig root) | `TezNetworkObject` + `TezNetworkTransform` — continuous, interpolated, predicted |
-| Every other player's object | Same components — spawned/interpolated automatically |
-| Discrete events (fire, jump, emote) | `client.SendAction(kind, target)` |
-| Chat | `client.SendChat(text)` |
-| Anything else (pickups, doors, scores, world edits) | `client.SendCustom(kind, bytes)` — your payload, your encoding |
+| `Beginner/ConnectAndMove` | connect, join a room, see a remote peer move |
+| `Beginner/SyncObject` | `TezNetworkObject`/`TezNetworkTransform`, spawning |
+| `Beginner/ChatAndEvents` | chat, actions, custom messages, Channels |
+| `Advanced/Arena` | full 2D arena: joystick input, visuals, dressing |
 
-## The SDK components used here
+Sample scripts worth copying from: `TezMultiPlatformMove.cs` (keyboard + touch
+stick via `ITezMoveInput`), `TezMobileUI.cs`, `TezChatSample.cs`,
+`TezActionSample.cs`, `TezCustomSample.cs`, `TezGateProbe.cs` (NAT/gate
+diagnostics), `TezPlayerVisuals.cs`.
 
-| Component | Role |
-| --- | --- |
-| `TezManager` | Owns the connection: pumps the client every frame, exposes `Client`. One per scene. |
-| `TezNetworkObject` | Identity marker: "this GameObject is networked". Holds the peer id and owner flag. |
-| `TezNetworkTransform` | The actual sync: streams your input as velocity (owner) or interpolates snapshots (remote). |
-| `TezNetworkSpawner` | Instantiates your prefab once per peer on join, destroys it on leave. |
-| `ITezMoveInput` | One-method input contract (`Vector2 GetMove()`) — plug in keyboard, gamepad, touch, VR. |
-| `TezMultiPlatformMove` | Built-in `ITezMoveInput` implementation: keyboard/gamepad on desktop, virtual joystick on mobile. |
-| `TezMobileUI` | Auto-spawns touch joystick on mobile devices. Add to prefab alongside `TezMultiPlatformMove`. |
+## Building and running
 
-## The two tracks
+- **Editor**: open any sample scene and press Play against a local or hosted
+  `tez-server`.
+- **Android**: package `ir.cloudfort.tez`, IL2CPP, minSdk 28, targetSdk 36;
+  select the Android build profile in Build Settings.
+- **Windows / Web**: build profiles included; the Web target was validated via
+  an IL2CPP+WASM output in `Data/Plugins`.
+- Scripting defines used: `SENTIS_ANALYTICS_ENABLED`, `APP_UI_EDITOR_ONLY`.
 
-- **Beginner** (`Beginner/`) — three small scenes, one concept each. Start
-  with Scene 1 and work through in order; each has its own README:
-  1. `Scene1_ConnectAndMove` — connect and move yourself.
-  2. `Scene2_SyncObject` — arrange a prefab and see it sync for everyone.
-  3. `Scene3_ChatAndEvents` — chat, actions, and custom payloads.
-- **Advanced** (`Advanced/Arena`) — one complete, editor-arranged scene with
-  everything wired together, plus a numbered step-by-step README.
+`com.unity.purchasing` is in the manifest but nothing in this project uses it —
+it is template inheritance, not a dependency of the SDK.
 
-All sample code is in `Common/` and shared by both tracks.
+## Tests
 
-## Multi-platform support
+Codec conformance tests live in `Assets/TezSDK/Tests/Editor`. Run them from
+Window → General → Test Runner → Edit Mode inside Unity. They exercise
+`TezCodec`/`TezWire` framing against known-good byte layouts, so a protocol
+change breaks there before it breaks on the wire.
 
-The samples work on **desktop (keyboard/gamepad)** and **mobile (touch joystick)** out of the box:
+## Recent changes
 
-- **Desktop**: WASD/arrows + gamepad work automatically via `TezMultiPlatformMove`
-- **Mobile**: Add `TezMobileUI` to the prefab — it auto-spawns a virtual joystick on touch devices
-- **VR/Other**: Implement `ITezMoveInput` with your input source
+- **Channels service (newest, Oct 2026)**: `Runtime/Channels/*` — WebSocket
+  pub/sub with auto-reconnect and backoff, its own config/manager/events, and
+  the ChatAndEvents sample.
+- `TezClient` / `TezEventArgs` / config extended to surface channel-friendly
+  event payloads.
+- `TezNetworkTransform` refinements for smoother remote interpolation.
+- Web build profile + WASM validation pass.
 
-See [MultiPlatformSetup.md](MultiPlatformSetup.md) for prefab setup steps and build configuration.
+## Security notes
+
+- Keep live handshake secrets server-side; the local minter is dev-only.
+- Do not log full tokens or game keys; redact them in bug reports and device
+  logs.
