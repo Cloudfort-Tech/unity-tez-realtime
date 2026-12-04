@@ -1,0 +1,20 @@
+{
+  "name": "com.tez.client",
+  "version": "0.1.0",
+  "displayName": "Tez Realtime Client",
+  "description": "Game-agnostic realtime multiplayer client for the Tez engine: rooms, snapshots, reliable relay, structured data, channels, and a transport layer that switches between raw UDP and a WebSocket tunnel (TezBridge) with one Inspector toggle.",
+  "unity": "2021.3",
+  "documentationUrl": "https://github.com/Cloudfort-Tech/unity-tez-realtime",
+  "keywords": [
+    "tez",
+    "multiplayer",
+    "realtime",
+    "udp",
+    "websocket",
+    "networking"
+  ],
+  "author": {
+    "name": "Cloudfort",
+    "url": "https://cloudfort.ir"
+  }
+}

@@ -17,6 +17,8 @@ project here — the Unity SDK and its runnable samples.
 ## Contents
 
 - [What is in this repository](#what-is-in-this-repository)
+- [Install](#install)
+- [UDP ↔ TCP protocol switch](#udp--tcp-protocol-switch)
 - [Quick start](#quick-start)
 - [Core concepts](#core-concepts)
 - [Channels](#channels)
@@ -28,29 +30,53 @@ project here — the Unity SDK and its runnable samples.
 
 ## What is in this repository
 
+The repo root is an installable **UPM package** (`com.tez.client`):
+
 ```
-Assets/
-├── TezSDK/
-│   ├── Runtime/                  # the SDK itself (assembly: TezSDK.Runtime)
-│   │   ├── TezClient.cs          # connection state machine + send APIs
-│   │   ├── TezManager.cs         # MonoBehaviour bootstrap, pumps the client per frame
-│   │   ├── TezClientConfig.cs    # host/port, room, tick options
-│   │   ├── TezEventArgs.cs       # event payloads (peer join/leave, chat, custom…)
-│   │   ├── TezLocalPredictor.cs  # client-side prediction
-│   │   ├── TezWorldMirror.cs     # reconciled mirror of server state
-│   │   ├── TezTokenMinter.cs     # dev-only HMAC handshake tokens
-│   │   ├── Protocol/             # TezCodec, TezMessage, TezWire, TezAckTracker
-│   │   ├── Transports/           # ITezTransport + TezUdpTransport
-│   │   ├── Components/           # TezNetworkObject / Transform / Spawner, ITezMoveInput
-│   │   └── Channels/             # TezChannelsClient / Manager / Config / EventArgs
-│   └── Tests/Editor/             # codec conformance tests
-├── TezSamples/                   # runnable scenes + sample scripts (see Samples)
-└── Settings/                     # URP 2D renderer, InputSystem actions, Build Profiles
+package.json                      # com.tez.client
+Runtime/                          # the SDK itself (assembly: TezSDK.Runtime)
+├── TezClient.cs                  # connection state machine + send APIs
+├── TezManager.cs                 # MonoBehaviour bootstrap, pumps the client per frame
+├── TezClientConfig.cs            # host/port, protocol, room, tick options
+├── TezEventArgs.cs               # event payloads (peer join/leave, chat, custom…)
+├── TezLocalPredictor.cs          # client-side prediction
+├── TezWorldMirror.cs             # reconciled mirror of server state
+├── TezTokenMinter.cs             # dev-only HMAC handshake tokens
+├── Protocol/                     # TezCodec, TezMessage, TezWire, TezAckTracker
+├── Transports/                   # ITezTransport + UDP + WebSocket tunnel
+├── Components/                   # TezNetworkObject / Transform / Spawner, ITezMoveInput
+└── Channels/                     # TezChannelsClient / Manager / Config / EventArgs
 ```
 
 There are no third-party native plugins: the SDK only uses
 `UnityEngine` + `System.Net.Sockets` (UDP) and `System.Net.WebSockets`
-(Channels).
+(WebSocket tunnel + Channels).
+
+## Install
+
+Window → Package Manager → **+ → Add package from git URL**:
+
+```
+https://github.com/Cloudfort-Tech/unity-tez-realtime.git#v0.1.0
+```
+
+or in `Packages/manifest.json`:
+
+```json
+"com.tez.client": "https://github.com/Cloudfort-Tech/unity-tez-realtime.git#v0.1.0"
+```
+
+## UDP ↔ TCP protocol switch
+
+`TezManager` has a **Protocol** dropdown (and `TezClientConfig.Protocol`
+in code):
+
+- `Udp` — raw datagrams straight to the engine (`Host` + `Port`, default
+  `9000`). Fastest path; needs UDP reachability.
+- `WebSocket` — the same binary frames tunneled over TCP through a
+  `TezBridge` (one WS binary message = one Tez datagram). Set **Ws Url**,
+  e.g. `wss://tez.cloudfort.ir/tez`. Use this on restrictive networks and
+  for WebGL builds (UDP is blocked in browsers).
 
 ## Quick start
 
@@ -167,7 +193,11 @@ change breaks there before it breaks on the wire.
 
 ## Recent changes
 
-- **Channels service (newest, Oct 2026)**: `Runtime/Channels/*` — WebSocket
+- **v0.1.0 (Dec 2026)**: repo repackaged as a UPM git package; **Protocol
+  dropdown** on `TezManager` to switch the realtime transport between raw
+  UDP and a WebSocket tunnel (TezBridge) without code changes;
+  `ITezRepointable` follows server redirects over the tunnel.
+- **Channels service (Oct 2026)**: `Runtime/Channels/*` — WebSocket
   pub/sub with auto-reconnect and backoff, its own config/manager/events, and
   the ChatAndEvents sample.
 - `TezClient` / `TezEventArgs` / config extended to surface channel-friendly
