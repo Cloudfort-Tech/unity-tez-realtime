@@ -46,24 +46,29 @@ Runtime/                          # the SDK itself (assembly: TezSDK.Runtime)
 ├── Transports/                   # ITezTransport + UDP + WebSocket tunnel
 ├── Components/                   # TezNetworkObject / Transform / Spawner, ITezMoveInput
 └── Channels/                     # TezChannelsClient / Manager / Config / EventArgs
+Tests/Editor/                     # edit-mode tests
+Tez-0.1.1.unitypackage            # SDK, tests and sample scripts for Assets/ installs
 ```
 
 There are no third-party native plugins: the SDK only uses
 `UnityEngine` + `System.Net.Sockets` (UDP) and `System.Net.WebSockets`
 (WebSocket tunnel + Channels).
 
+Install either the UPM package or the `.unitypackage`, not both: they hold the
+same assets.
+
 ## Install
 
 Window → Package Manager → **+ → Add package from git URL**:
 
 ```
-https://github.com/Cloudfort-Tech/unity-tez-realtime.git#v0.1.0
+https://github.com/Cloudfort-Tech/unity-tez-realtime.git#v0.1.1
 ```
 
 or in `Packages/manifest.json`:
 
 ```json
-"com.tez.client": "https://github.com/Cloudfort-Tech/unity-tez-realtime.git#v0.1.0"
+"com.tez.client": "https://github.com/Cloudfort-Tech/unity-tez-realtime.git#v0.1.1"
 ```
 
 ## UDP ↔ TCP protocol switch
@@ -75,39 +80,50 @@ in code):
   `9000`). Fastest path; needs UDP reachability.
 - `WebSocket` — the same binary frames tunneled over TCP through a
   `TezBridge` (one WS binary message = one Tez datagram). Set **Ws Url**,
-  e.g. `wss://tez.cloudfort.ir/tez`. Use this on restrictive networks and
-  for WebGL builds (UDP is blocked in browsers).
+  e.g. `wss://tez.cloudfort.ir/tez`. Use this on networks that
+  block UDP.
+
+**WebGL is not supported.** Both transports and Channels need threads or
+`System.Net` sockets, which browsers do not offer. For browser games use the
+[JS SDK](https://github.com/Cloudfort-Tech/js-udp-tez).
 
 ## Quick start
 
-1. Open the project in **Unity 6000.5.8f1** (Android, Windows and Web build
-   profiles ship in `Assets/Settings/Build Profiles`).
+1. Install the package (above) in a Unity 2021.3 or newer project.
 2. Put a `TezManager` in the boot scene. Inspector defaults: host
    `127.0.0.1`, port `9000` — point them at `tez.cloudfort.ir` (or your own
    `tez-server`) for live play.
 3. Connect and join a room from your game flow:
 
 ```csharp
-var client = TezManager.Instance.Client;
-await client.ConnectAsync();
-client.JoinRoom("arena-1");
+var client = TezManager.Instance.Client;   // created by TezManager on Start
+client.JoinSucceeded += e => Debug.Log($"joined {e.RoomName}");
+client.JoinFailed += e => Debug.Log($"could not join {e.RoomName}"); // full or unreachable
+
+if (client.State == TezClientState.Connected) client.JoinRoom("arena-1");
+else client.Connected += _ => client.JoinRoom("arena-1");
 ```
+
+   To join one room right after connecting, set **Auto Join Room** on the
+   `TezManager` instead. To connect later, turn **Connect On Start** off and
+   call `TezManager.Instance.Connect()`.
 
 4. Send per-frame movement as input, and one-shot events as actions/custom
    messages:
 
 ```csharp
-client.SendInput(moveDir, facing);      // every frame, unreliable
-client.SendAction("jump");              // reliable, acked
-client.SendChat("gg");                  // reliable text
-client.SendCustom(myWireBytes);         // your own payload
+client.SendInput(moveDir, facing);                  // at a fixed rate, unreliable
+client.SendAction(kind: 1, target: 0);              // reliable; target 0 = whole room
+client.SendChat("gg");                              // reliable text
+client.SendCustom(7, bytes, bytes.Length);          // your own payload, up to about 1,180 bytes
+client.SendData(new Dictionary<string, object> { ["hp"] = 80 }); // JSON, compatible with the JS SDK
 ```
 
 5. Attach `TezNetworkObject` + `TezNetworkTransform` to the player prefab and a
    `TezNetworkSpawner` to the scene; remote peers are instantiated and
    interpolated automatically.
 
-The fastest way to see all of this working is the Beginner sample scenes below.
+The sample scripts below show all of this in use.
 
 ## Core concepts
 
@@ -125,21 +141,23 @@ ICMP-reset noise on closed peers). The `ITezTransport` seam exists so other
 transports can be swapped in.
 
 **Reliability.** Protocol-level pieces: `TezCodec`/`TezWire` (framing),
-`TezAckTracker` (reliable message acks), `TezWorldMirror` +
+`TezAckTracker` (reliable message acks; unacked messages are resent, repeated
+ones are delivered once), `TezWorldMirror` +
 `TezLocalPredictor` (reconciling local prediction against the server's view).
 
 ## Channels
 
-`Assets/TezSDK/Runtime/Channels` is a separate WebSocket pub/sub client — it
+`Runtime/Channels` is a separate WebSocket pub/sub client — it
 does not need the UDP connection or a joined room, so chat/presence can run in
 menus while no match exists.
 
 - Endpoint shape: `wss://tez.cloudfort.ir/v1/channels/ws?key=<game-key>`
 - `TezChannelsManager` is the MonoBehaviour bootstrap; `TezChannelsClient`
-  handles the socket, auto-reconnecting with backoff.
-- Subscribe/publish by channel name; incoming events surface through
-  `TezChannelsEventArgs` (message received, presence changes, connection
-  state).
+  handles the socket, reconnects with backoff and subscribes to your channels
+  again. `Subscribe` may be called before the connection is up.
+- Clients subscribe; publishing is done by your backend. Incoming events surface
+  through `EventReceived` / `OnEvent`, presence through `PresenceChanged`,
+  connection state through `Connected` / `Disconnected`.
 
 Channels were the last major feature added to the SDK (see
 [Recent changes](#recent-changes)).
@@ -152,12 +170,15 @@ matches the `tez-server` Rust Authenticator.
 - `TezTokenMinter` computes those tokens locally **for development only** — it
   embeds the secret in the client.
 - In production the game's own backend mints the token at login and the client
-  only receives the result. Never ship a build with `TezTokenMinter` wired to
+  only receives the result: set `TezManager.Token` (or
+  `TezClientConfig.Token`) before connecting. Never ship a build with `TezTokenMinter` wired to
   live credentials.
 
 ## Samples
 
-All under `Assets/TezSamples`, each with its own README:
+The sample scripts are in `Tez-0.1.1.unitypackage` (Assets → Import Package →
+Custom Package) and land in `Assets/TezSamples/Common`. The scenes they were
+written for are not part of this repository:
 
 | Scene | What it teaches |
 | --- | --- |
@@ -173,26 +194,25 @@ diagnostics), `TezPlayerVisuals.cs`.
 
 ## Building and running
 
-- **Editor**: open any sample scene and press Play against a local or hosted
-  `tez-server`.
-- **Android**: package `ir.cloudfort.tez`, IL2CPP, minSdk 28, targetSdk 36;
-  select the Android build profile in Build Settings.
-- **Windows / Web**: build profiles included; the Web target was validated via
-  an IL2CPP+WASM output in `Data/Plugins`.
-- Scripting defines used: `SENTIS_ANALYTICS_ENABLED`, `APP_UI_EDITOR_ONLY`.
-
-`com.unity.purchasing` is in the manifest but nothing in this project uses it —
-it is template inheritance, not a dependency of the SDK.
+- **Editor**: press Play against a local or hosted `tez-server`.
+- **Desktop, Android, iOS**: Mono or IL2CPP, no extra settings.
+- **WebGL**: not supported, see above.
 
 ## Tests
 
-Codec conformance tests live in `Assets/TezSDK/Tests/Editor`. Run them from
-Window → General → Test Runner → Edit Mode inside Unity. They exercise
+Edit-mode tests live in `Tests/Editor`. Add `"testables": ["com.tez.client"]` to
+your `Packages/manifest.json`, then run them from Window → General → Test
+Runner → Edit Mode. They cover the client's delivery rules and exercise
 `TezCodec`/`TezWire` framing against known-good byte layouts, so a protocol
 change breaks there before it breaks on the wire.
 
 ## Recent changes
 
+- **v0.1.1**: `.meta` files added (without them Unity ignored the whole UPM
+  package); reliable messages are resent until acked and never delivered twice;
+  a failed room switch keeps the old room; `SendData` writes valid JSON;
+  Channels subscribe again after a reconnect, retry a failed first connect and
+  deliver unescaped text; `TezManager.Token`; WebGL documented as unsupported.
 - **v0.1.0 (Dec 2026)**: repo repackaged as a UPM git package; **Protocol
   dropdown** on `TezManager` to switch the realtime transport between raw
   UDP and a WebSocket tunnel (TezBridge) without code changes;
@@ -203,7 +223,6 @@ change breaks there before it breaks on the wire.
 - `TezClient` / `TezEventArgs` / config extended to surface channel-friendly
   event payloads.
 - `TezNetworkTransform` refinements for smoother remote interpolation.
-- Web build profile + WASM validation pass.
 
 ## Security notes
 

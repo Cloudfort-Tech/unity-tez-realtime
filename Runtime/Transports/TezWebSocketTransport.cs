@@ -10,8 +10,8 @@ using UnityEngine;
 namespace Tez.Transports
 {
     /// <summary>
-    /// WebSocket datagram-tunnel transport — the browser/TCP path to a Tez
-    /// engine. Browsers cannot open raw UDP sockets, so a TezBridge process
+    /// WebSocket datagram-tunnel transport — the TCP path to a Tez
+    /// engine for networks that block UDP. A TezBridge process
     /// relays one raw Tez datagram per binary WebSocket frame between the
     /// client and the engine; the bridge never decodes the protocol, so
     /// every SDK feature works through it unchanged.
@@ -118,6 +118,14 @@ namespace Tez.Transports
                 ws.Dispose();
                 cts.Dispose();
                 throw;
+            }
+
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                ws.Abort(); // closed while dialing
+                ws.Dispose();
+                cts.Dispose();
+                throw new ObjectDisposedException(nameof(TezWebSocketTransport));
             }
 
             _ws = ws;
@@ -390,6 +398,11 @@ namespace Tez.Transports
                 var ack = JsonUtility.FromJson<RepointAckMessage>(json);
                 if (ack != null && ack.type == "tez:repoint")
                 {
+                    if (ack.ok)
+                    {
+                        // Whatever is still queued came from the old node.
+                        while (_datagrams.TryDequeue(out _)) { }
+                    }
                     _repointOk = ack.ok;
                     _repointError = ack.error;
                     _repointAck.Set();

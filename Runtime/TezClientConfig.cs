@@ -21,7 +21,8 @@ namespace Tez
         /// <see cref="Host"/>:<see cref="Port"/>;
         /// <see cref="TezProtocol.WebSocket"/> tunnels the very same
         /// datagrams through a TezBridge over TCP
-        /// (<see cref="WsUrl"/>) — required for WebGL/browser builds.
+        /// (<see cref="WsUrl"/>), for networks that block UDP. WebGL builds
+        /// are not supported by either.
         /// </summary>
         public TezProtocol Protocol = TezProtocol.Udp;
 
@@ -60,6 +61,15 @@ namespace Tez
 
         /// <summary>Time without a RoomJoined reply after which JoinFailed fires (server rejects only full rooms).</summary>
         public float JoinTimeoutSec = 5f;
+
+        /// <summary>Resend interval for reliable messages the server has not acked.</summary>
+        public float RetransmitIntervalSec = 0.2f;
+
+        /// <summary>Resends per reliable message before it is dropped.</summary>
+        public int MaxRetransmits = 8;
+
+        /// <summary>Redirects followed in a row before giving up; resets once a room is joined.</summary>
+        public int MaxRedirects = 4;
 
         /// <summary>Emit Debug.Log lines for connect/disconnect/error transitions.</summary>
         public bool DebugLogs;

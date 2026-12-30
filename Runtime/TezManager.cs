@@ -25,7 +25,7 @@ namespace Tez
         [Tooltip("Tez engine UDP port (default engine bind is 9000).")]
         public int Port = 9000;
 
-        [Tooltip("Realtime transport. Udp: raw datagrams to Host:Port (native platforms). WebSocket: same datagrams tunnelled through a TezBridge over TCP — required for WebGL/browser builds.")]
+        [Tooltip("Realtime transport. Udp: raw datagrams to Host:Port (needs UDP to be reachable). WebSocket: same datagrams tunnelled through a TezBridge over TCP, for networks that block UDP. WebGL is not supported by either.")]
         [SerializeField] private TezProtocol protocol = TezProtocol.Udp;
 
         [Tooltip("TezBridge endpoint used with the WebSocket protocol (ws:// or wss:// URL, path /tez).")]
@@ -33,6 +33,16 @@ namespace Tez
 
         [Tooltip("Optional room joined automatically right after connect.")]
         public string AutoJoinRoom = "lobby";
+
+        [Tooltip("Base64 handshake token, needed when the server runs with an auth key. For tests only: production tokens expire, so fetch one from your backend and set TezManager.Token before Connect. Never put the auth key itself in a build.")]
+        [SerializeField] private string tokenBase64 = "";
+
+        /// <summary>
+        /// Handshake token for the next <see cref="Connect"/>, usually fetched
+        /// from your backend. Overrides the Inspector value; null uses that,
+        /// or the open dev-mode token when it is empty.
+        /// </summary>
+        public byte[] Token { get; set; }
 
         [Header("Behavior")]
         public bool ConnectOnStart = true;
@@ -90,12 +100,9 @@ namespace Tez
         public TezClient Connect()
         {
 #if UNITY_WEBGL && !UNITY_EDITOR
-            if (protocol == TezProtocol.Udp)
-            {
-                Debug.LogError("[Tez] WebGL cannot open raw UDP sockets — switch the Tez Manager protocol to WebSocket (browsers need the TezBridge tunnel) and set the bridge URL.");
-                return null;
-            }
-#endif
+            Debug.LogError("[Tez] WebGL builds are not supported: this SDK needs threads and System.Net sockets, which browsers do not offer. Use the Tez JS SDK in the page instead.");
+            return null;
+#else
 
             if (Client != null)
             {
@@ -112,13 +119,30 @@ namespace Tez
                 Room = string.IsNullOrEmpty(AutoJoinRoom) ? null : AutoJoinRoom,
                 DebugLogs = DebugLogs,
             };
+            byte[] token = Token;
+            if (token == null && !string.IsNullOrWhiteSpace(tokenBase64))
+            {
+                try
+                {
+                    token = System.Convert.FromBase64String(tokenBase64.Trim());
+                }
+                catch (System.FormatException)
+                {
+                    Debug.LogError("[Tez] The Tez Manager token is not valid base64; it was ignored.");
+                }
+            }
+            if (token != null)
+            {
+                config.Token = token;
+            }
             Client = new TezClient(config);
             ClientCreated?.Invoke(Client);
             Client.Connect();
             return Client;
+#endif
         }
 
-        /// <summary>Tear down the current client (fires its Disconnected event on the next pump).</summary>
+        /// <summary>Tear down the current client (its Disconnected event fires before this returns).</summary>
         public void Disconnect()
         {
             Client?.Dispose();

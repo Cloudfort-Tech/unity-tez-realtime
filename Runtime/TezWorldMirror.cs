@@ -30,6 +30,12 @@ namespace Tez
         int _start;
         int _count;
 
+        /// <summary>Ticks further back than this mean the server's counter restarted.</summary>
+        const int MaxLateTicks = 300;
+
+        // Tick that last wrote each field, in mask-bit order.
+        readonly uint[] _fieldTicks = new uint[7];
+
         public uint PeerId { get; }
         public Vector2 Position { get; private set; }
         public Vector2 Velocity { get; private set; }
@@ -60,18 +66,25 @@ namespace Tez
 
         internal void ApplyDelta(in TezPlayerDelta delta, uint tick, double now)
         {
-            if (delta.HasPos) Position = delta.Pos;
-            if (delta.HasVel) Velocity = delta.Vel;
-            if (delta.HasFacing) Facing = delta.Facing;
-            if (delta.HasPos3D) Position3D = delta.Pos3D;
-            if (delta.HasVel3D) Velocity3D = delta.Vel3D;
-            if (delta.HasRotation) Rotation = delta.Rotation;
-            if (delta.HasScale) Scale = delta.Scale;
-            LastTick = tick;
+            // UDP reorders: a late snapshot must not roll back newer state,
+            // but fields nothing newer has touched are still worth taking.
+            bool late = IsOlderTick(tick, LastTick);
+            if (delta.HasPos && Take(0, tick, late)) Position = delta.Pos;
+            if (delta.HasVel && Take(1, tick, late)) Velocity = delta.Vel;
+            if (delta.HasFacing && Take(2, tick, late)) Facing = delta.Facing;
+            if (delta.HasPos3D && Take(3, tick, late)) Position3D = delta.Pos3D;
+            if (delta.HasVel3D && Take(4, tick, late)) Velocity3D = delta.Vel3D;
+            if (delta.HasRotation && Take(5, tick, late)) Rotation = delta.Rotation;
+            if (delta.HasScale && Take(6, tick, late)) Scale = delta.Scale;
             if (delta.Mask == TezWire.FAll)
             {
                 HasFullSnapshot = true;
             }
+            if (late)
+            {
+                return; // the sample buffer stays chronological
+            }
+            LastTick = tick;
 
             // Full masks occur during normal play (all fields changing when
             // a player starts moving), so discontinuities are detected by
@@ -92,6 +105,22 @@ namespace Tez
             {
                 _count++;
             }
+        }
+
+        bool Take(int field, uint tick, bool late)
+        {
+            if (late && IsOlderTick(tick, _fieldTicks[field]))
+            {
+                return false;
+            }
+            _fieldTicks[field] = tick;
+            return true;
+        }
+
+        internal static bool IsOlderTick(uint tick, uint reference)
+        {
+            int behind = unchecked((int)(reference - tick));
+            return behind > 0 && behind <= MaxLateTicks;
         }
 
         Sample At(int i) => _buf[(_start + i) % _buf.Length];
@@ -276,6 +305,7 @@ namespace Tez
         public void Clear()
         {
             _players.Clear();
+            LastTick = 0;
         }
 
         /// <summary>
@@ -289,7 +319,7 @@ namespace Tez
             {
                 EnsureView(deltas[i].Peer).ApplyDelta(deltas[i], tick, now);
             }
-            if (count > 0)
+            if (count > 0 && !TezPlayerView.IsOlderTick(tick, LastTick))
             {
                 LastTick = tick;
             }

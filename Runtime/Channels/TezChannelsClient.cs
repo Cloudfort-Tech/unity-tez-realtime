@@ -1,10 +1,12 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.IO;
 using System.Net.WebSockets;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
+using Tez.Protocol;
 using UnityEngine;
 using UnityEngine.Networking;
 
@@ -28,7 +30,19 @@ namespace Tez.Channels
     {
         readonly TezChannelsConfig _config;
         readonly ConcurrentQueue<Action> _mainThreadCallbacks = new ConcurrentQueue<Action>();
-        readonly Dictionary<string, bool> _subscribedChannels = new Dictionary<string, bool>();
+
+        enum SubscriptionState : byte
+        {
+            /// <summary>To be sent once a connection is ready.</summary>
+            Wanted,
+            /// <summary>Authenticating, or sent and not confirmed yet.</summary>
+            Pending,
+            Confirmed,
+        }
+
+        // Every channel the game wants; survives reconnects.
+        readonly Dictionary<string, SubscriptionState> _subscriptions = new Dictionary<string, SubscriptionState>();
+        readonly object _stateLock = new object(); // guards _subscriptions, _reconnecting and _reconnectAttempts
         readonly Dictionary<string, Dictionary<string, Action<string>>> _eventHandlers
             = new Dictionary<string, Dictionary<string, Action<string>>>();
         // channel → user_ids currently on it, fed by the presence frames only.
@@ -40,7 +54,8 @@ namespace Tez.Channels
         CancellationTokenSource _cts;
         volatile bool _connected;
         volatile bool _disposing;
-        string _socketId;
+        volatile int _session; // bumped by Disconnect, so a reconnect loop from before it ends
+        volatile string _socketId;
 
         bool _reconnecting;
         int _reconnectAttempts;
@@ -59,7 +74,11 @@ namespace Tez.Channels
         /// <summary>The handshake completed; socket_id is now available.</summary>
         public event Action<TezChannelsConnectedEventArgs> Connected;
 
-        /// <summary>The WebSocket connection closed (clean or unexpected).</summary>
+        /// <summary>
+        /// The WebSocket connection closed (clean or unexpected). With
+        /// AutoReconnect on, a new Connected event follows once it is back,
+        /// and all channels are subscribed again.
+        /// </summary>
         public event Action<TezChannelsDisconnectedEventArgs> Disconnected;
 
         /// <summary>The server sent an error frame.</summary>
@@ -96,54 +115,90 @@ namespace Tez.Channels
             _authProvider = authProvider;
         }
 
-        /// <summary>Open the WebSocket and start receiving. Throws if already connected.</summary>
+        /// <summary>
+        /// Open the WebSocket and start receiving. The task completes after
+        /// the first attempt; if that fails, ErrorReceived fires and, with
+        /// AutoReconnect on, further attempts follow in the background.
+        /// </summary>
         public async Task Connect()
         {
-            if (_connected)
+            lock (_stateLock)
             {
-                Log("Already connected");
-                return;
+                if (_connected || _reconnecting)
+                {
+                    Log("Already connected or connecting");
+                    return;
+                }
+                _reconnecting = true; // covers this attempt too
+                _reconnectAttempts = 0;
             }
-
             _disposing = false;
-            _reconnectAttempts = 0;
-            _reconnecting = false;
 
-            await DoConnect();
+            string error = await TryOpen();
+            lock (_stateLock) _reconnecting = false;
+            if (error != null && !_disposing)
+            {
+                LogError($"Connection failed: {error}");
+                _mainThreadCallbacks.Enqueue(() =>
+                    ErrorReceived?.Invoke(new TezChannelsErrorEventArgs("connect_failed", error, null)));
+                TriggerReconnect();
+            }
+            else if (error == null && !_connected)
+            {
+                TriggerReconnect(); // lost again while _reconnecting was still set
+            }
         }
 
-        /// <summary>Close the WebSocket. Does not trigger reconnection.</summary>
+        /// <summary>
+        /// Close the WebSocket and forget all subscriptions. Does not trigger
+        /// reconnection. Disconnected fires on the next Pump.
+        /// </summary>
         public void Disconnect()
         {
+            if (_disposing) return;
             _disposing = true;
+            _session++;
             _connected = false;
-            _reconnecting = false;
+            _socketId = null;
+            lock (_stateLock)
+            {
+                _reconnecting = false;
+                _subscriptions.Clear();
+            }
 
-            _cts?.Cancel();
-
-            if (_ws != null)
+            var ws = _ws;
+            _ws = null;
+            if (ws != null)
             {
                 try
                 {
-                    if (_ws.State == WebSocketState.Open)
+                    if (ws.State == WebSocketState.Open)
                     {
-                        _ws.CloseAsync(WebSocketCloseStatus.NormalClosure, "client disconnect",
-                            CancellationToken.None).Wait(TimeSpan.FromSeconds(2));
+                        ws.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "client disconnect",
+                            CancellationToken.None).Wait(TimeSpan.FromSeconds(1));
                     }
                 }
                 catch { }
-                try { _ws.Dispose(); } catch { }
-                _ws = null;
             }
+            // After the close frame: cancelling a pending receive aborts the socket.
+            _cts?.Cancel();
+            try { ws?.Dispose(); } catch { }
 
+            // Frames of the closed connection are of no use any more.
+            while (_mainThreadCallbacks.TryDequeue(out _)) { }
             _mainThreadCallbacks.Enqueue(() =>
-                Disconnected?.Invoke(new TezChannelsDisconnectedEventArgs("client disconnect")));
+            {
+                _presenceMembers.Clear();
+                Disconnected?.Invoke(new TezChannelsDisconnectedEventArgs("client disconnect"));
+            });
             Log("Disconnected");
         }
 
+        /// <summary>Disconnect; the Disconnected event fires before this returns.</summary>
         public void Dispose()
         {
             Disconnect();
+            Pump();
             _cts?.Dispose();
             _cts = null;
         }
@@ -165,86 +220,113 @@ namespace Tez.Channels
 
         /// <summary>
         /// Subscribe to a channel. For presence- and private- channels the
-        /// auth provider is called automatically to obtain a grant.
+        /// auth provider is called automatically to obtain a grant. Without a
+        /// ready connection the channel is remembered and subscribed as soon
+        /// as there is one, and again after every reconnect, until
+        /// <see cref="Unsubscribe"/> or <see cref="Disconnect"/>.
         /// </summary>
         public async Task Subscribe(string channel)
         {
-            if (!IsConnected)
+            string socketId = IsConnected ? _socketId : null;
+            lock (_stateLock)
             {
-                LogError($"Cannot subscribe to '{channel}': not connected");
+                if (_subscriptions.TryGetValue(channel, out var state) && state != SubscriptionState.Wanted)
+                {
+                    Log($"Already subscribed to {channel}");
+                    return;
+                }
+                _subscriptions[channel] = string.IsNullOrEmpty(socketId)
+                    ? SubscriptionState.Wanted
+                    : SubscriptionState.Pending;
+            }
+            if (string.IsNullOrEmpty(socketId))
+            {
+                Log($"Will subscribe to {channel} once connected");
                 return;
             }
 
-            if (_subscribedChannels.ContainsKey(channel))
-            {
-                Log($"Already subscribed to {channel}");
-                return;
-            }
-
-            _subscribedChannels[channel] = false;
-
-            string subscribeData;
-
-            if (channel.StartsWith("private-") || channel.StartsWith("presence-"))
+            string grant = null;
+            if (channel.StartsWith("private-", StringComparison.Ordinal) || channel.StartsWith("presence-", StringComparison.Ordinal))
             {
                 string authResponse = null;
                 for (int attempt = 0; attempt < 3; attempt++)
                 {
-                    authResponse = await AuthenticateChannel(channel);
+                    try
+                    {
+                        authResponse = await AuthenticateChannel(channel, socketId);
+                    }
+                    catch (Exception e)
+                    {
+                        LogError($"Auth provider failed for {channel}: {e.Message}");
+                    }
+                    if (!StillWanted(channel, socketId)) return;
                     if (authResponse != null) break;
 
                     if (attempt < 2)
                     {
                         Log($"Auth attempt {attempt + 1} failed for {channel}, retrying in 2s...");
                         await Task.Delay(2000);
-                        if (!IsConnected)
-                        {
-                            LogError("Disconnected during auth retry");
-                            return;
-                        }
+                        if (!StillWanted(channel, socketId)) return;
                     }
                 }
 
                 if (authResponse == null)
                 {
                     LogError($"Channel auth failed for {channel} after 3 attempts");
-                    _mainThreadCallbacks.Enqueue(() =>
-                        ErrorReceived?.Invoke(new TezChannelsErrorEventArgs(
-                            "auth_failed", "Channel authentication failed", channel)));
+                    FailSubscription(channel, "auth_failed", "Channel authentication failed");
                     return;
                 }
 
-                string grant = ExtractGrant(authResponse);
+                grant = ExtractGrant(authResponse);
                 if (string.IsNullOrEmpty(grant))
                 {
-                    LogError($"No grant in auth response for {channel}: {authResponse}");
-                    _mainThreadCallbacks.Enqueue(() =>
-                        ErrorReceived?.Invoke(new TezChannelsErrorEventArgs(
-                            "invalid_auth", "Invalid auth response from server", channel)));
+                    LogError($"No grant in the auth response for {channel}");
+                    FailSubscription(channel, "invalid_auth", "Invalid auth response from server");
                     return;
                 }
-
-                subscribeData = $"{{\"v\":1,\"type\":\"subscribe\",\"channel\":\"{EscapeJson(channel)}\",\"auth\":\"{EscapeJson(grant)}\"}}";
             }
-            else
+
+            var frame = new Dictionary<string, object> { ["v"] = 1, ["type"] = "subscribe", ["channel"] = channel };
+            if (grant != null) frame["auth"] = grant;
+            Send(frame);
+        }
+
+        /// <summary>
+        /// Whether a subscription begun on the given connection should go on.
+        /// If not, it was cancelled, or the next welcome starts it over.
+        /// </summary>
+        bool StillWanted(string channel, string socketId)
+        {
+            lock (_stateLock)
             {
-                subscribeData = $"{{\"v\":1,\"type\":\"subscribe\",\"channel\":\"{EscapeJson(channel)}\"}}";
+                return _socketId == socketId && _subscriptions.TryGetValue(channel, out var state)
+                    && state == SubscriptionState.Pending;
             }
+        }
 
-            await SendMessage(subscribeData);
-            Log($"Subscribe sent for {channel}, waiting for ack...");
+        /// <summary>Drop the channel, so a later Subscribe call tries again, and report why.</summary>
+        void FailSubscription(string channel, string code, string message)
+        {
+            lock (_stateLock) _subscriptions.Remove(channel);
+            _mainThreadCallbacks.Enqueue(() =>
+                ErrorReceived?.Invoke(new TezChannelsErrorEventArgs(code, message, channel)));
         }
 
         /// <summary>Unsubscribe from a channel.</summary>
-        public async Task Unsubscribe(string channel)
+        public Task Unsubscribe(string channel)
         {
-            if (!IsConnected) return;
-
-            string msg = $"{{\"type\":\"unsubscribe\",\"v\":1,\"channel\":\"{EscapeJson(channel)}\"}}";
-            await SendMessage(msg);
-            _subscribedChannels.Remove(channel);
+            bool sent;
+            lock (_stateLock)
+            {
+                sent = _subscriptions.TryGetValue(channel, out var state) && state != SubscriptionState.Wanted;
+                _subscriptions.Remove(channel);
+            }
             _presenceMembers.Remove(channel);
-            Log($"Unsubscribed from {channel}");
+            if (sent && IsConnected)
+            {
+                Send(new Dictionary<string, object> { ["v"] = 1, ["type"] = "unsubscribe", ["channel"] = channel });
+            }
+            return Task.CompletedTask;
         }
 
         /// <summary>Register a callback for a specific event on a channel.</summary>
@@ -276,11 +358,11 @@ namespace Tez.Channels
 
         // ── auth ──────────────────────────────────────────────────────
 
-        async Task<string> AuthenticateChannel(string channel)
+        async Task<string> AuthenticateChannel(string channel, string socketId)
         {
             if (_authProvider != null)
             {
-                return await _authProvider(channel, _socketId ?? "");
+                return await _authProvider(channel, socketId);
             }
 
             if (string.IsNullOrEmpty(_config.BroadcastingAuthUrl))
@@ -289,9 +371,11 @@ namespace Tez.Channels
                 return null;
             }
 
-            string channelEsc = channel.Replace("\\", "\\\\").Replace("\"", "\\\"");
-            string socketEsc = (_socketId ?? "").Replace("\\", "\\\\").Replace("\"", "\\\"");
-            string body = $"{{\"channel_name\":\"{channelEsc}\",\"socket_id\":\"{socketEsc}\"}}";
+            string body = TezJson.Serialize(new Dictionary<string, object>
+            {
+                ["channel_name"] = channel,
+                ["socket_id"] = socketId,
+            });
 
             using (var request = new UnityWebRequest(_config.BroadcastingAuthUrl, "POST"))
             {
@@ -325,215 +409,162 @@ namespace Tez.Channels
         {
             // The subscribe frame carries the value in a wire field called "auth", and
             // that is what broadcasting servers return; "grant" is the older alias.
-            return ExtractQuotedField(json, "auth") ?? ExtractQuotedField(json, "grant");
-        }
-
-        static string ExtractQuotedField(string json, string fieldName)
-        {
-            string key = $"\"{fieldName}\"";
-            int ki = json.IndexOf(key);
-            if (ki < 0) return null;
-
-            int ci = json.IndexOf(':', ki + key.Length);
-            if (ci < 0) return null;
-
-            int vs = ci + 1;
-            while (vs < json.Length && char.IsWhiteSpace(json[vs])) vs++;
-            if (vs >= json.Length || json[vs] != '"') return null;
-
-            int i = vs + 1;
-            while (i < json.Length)
-            {
-                if (json[i] == '\\') { i += 2; continue; }
-                if (json[i] == '"') break;
-                i++;
-            }
-            return json.Substring(vs + 1, i - vs - 1);
-        }
-
-        static string EscapeJson(string value)
-        {
-            if (string.IsNullOrEmpty(value)) return "";
-            var sb = new StringBuilder(value.Length + 8);
-            foreach (char c in value)
-            {
-                switch (c)
-                {
-                    case '"': sb.Append("\\\""); break;
-                    case '\\': sb.Append("\\\\"); break;
-                    case '\n': sb.Append("\\n"); break;
-                    case '\r': sb.Append("\\r"); break;
-                    case '\t': sb.Append("\\t"); break;
-                    default:
-                        if (c < 0x20) sb.Append($"\\u{(int)c:x4}");
-                        else sb.Append(c);
-                        break;
-                }
-            }
-            return sb.ToString();
+            return TezJson.GetField(json, "auth") ?? TezJson.GetField(json, "grant");
         }
 
         // ── WebSocket receive loop ────────────────────────────────────
 
-        async Task DoConnect()
+        /// <summary>Dial once and start receiving. Returns the error, or null on success.</summary>
+        async Task<string> TryOpen()
         {
+            var ws = new ClientWebSocket();
+            var cts = new CancellationTokenSource();
             try
             {
                 _cts?.Cancel();
                 _cts?.Dispose();
-                _cts = new CancellationTokenSource();
-                _ws = new ClientWebSocket();
+                _ws?.Dispose();
+                _cts = cts;
+                _ws = ws;
+                _socketId = null;
 
-                Log($"Connecting to {_config.Endpoint}");
-                await _ws.ConnectAsync(new Uri(_config.Endpoint), _cts.Token);
+                Log("Connecting...");
+                await ws.ConnectAsync(new Uri(_config.Endpoint), cts.Token);
+                if (_disposing)
+                {
+                    ws.Dispose();
+                    return "disconnected while connecting";
+                }
 
                 _connected = true;
                 Log("WebSocket connected, waiting for welcome...");
-
-                _ = ReceiveLoop(_cts.Token);
+                _ = ReceiveLoop(ws, cts.Token);
+                return null;
             }
             catch (Exception e)
             {
-                LogError($"Connection failed: {e.Message}");
-                _mainThreadCallbacks.Enqueue(() =>
-                    ErrorReceived?.Invoke(new TezChannelsErrorEventArgs("connect_failed", e.Message, null)));
+                ws.Dispose();
+                return e.Message;
             }
         }
 
-        async Task ReceiveLoop(CancellationToken ct)
+        async Task ReceiveLoop(ClientWebSocket ws, CancellationToken ct)
         {
             var buffer = new byte[16384];
+            string reason = "connection lost";
 
             try
             {
-                while (!ct.IsCancellationRequested && _ws != null && _ws.State == WebSocketState.Open)
+                using (var frame = new MemoryStream())
                 {
-                    var sb = new StringBuilder();
-                    WebSocketReceiveResult result;
-
-                    do
+                    while (ws.State == WebSocketState.Open)
                     {
-                        result = await _ws.ReceiveAsync(new ArraySegment<byte>(buffer), ct);
+                        // Decode only the whole message: a character may span two reads.
+                        frame.SetLength(0);
+                        WebSocketReceiveResult result;
+                        do
+                        {
+                            result = await ws.ReceiveAsync(new ArraySegment<byte>(buffer), ct);
+                            frame.Write(buffer, 0, result.Count);
+                        } while (!result.EndOfMessage);
+
                         if (result.MessageType == WebSocketMessageType.Close)
                         {
-                            Log("Server closed connection");
-                            _connected = false;
-                            TriggerReconnect();
-                            return;
+                            reason = "closed by server";
+                            break;
                         }
-                        sb.Append(Encoding.UTF8.GetString(buffer, 0, result.Count));
-                    } while (!result.EndOfMessage);
 
-                    string message = sb.ToString();
-                    _mainThreadCallbacks.Enqueue(() => HandleMessage(message));
+                        string message = Encoding.UTF8.GetString(frame.GetBuffer(), 0, (int)frame.Length);
+                        _mainThreadCallbacks.Enqueue(() =>
+                        {
+                            if (_ws == ws) HandleMessage(message);
+                        });
+                    }
                 }
-
-                if (!ct.IsCancellationRequested)
-                {
-                    _connected = false;
-                    TriggerReconnect();
-                }
-            }
-            catch (OperationCanceledException) { }
-            catch (WebSocketException e)
-            {
-                if (e.Message.Contains("close handshake") || e.Message.Contains("closed"))
-                    Log($"WebSocket closed: {e.Message}");
-                else
-                    LogError($"WebSocket error: {e.Message}");
-                _connected = false;
-                TriggerReconnect();
             }
             catch (Exception e)
             {
-                LogError($"Receive error: {e.Message}");
-                _connected = false;
-                TriggerReconnect();
+                reason = $"connection lost: {e.Message}";
             }
+
+            if (_disposing || _ws != ws) return; // closed locally, or already replaced
+            Log(reason);
+            _connected = false;
+            _socketId = null;
+            lock (_stateLock)
+            {
+                foreach (string channel in new List<string>(_subscriptions.Keys))
+                    _subscriptions[channel] = SubscriptionState.Wanted;
+            }
+            _mainThreadCallbacks.Enqueue(() =>
+                Disconnected?.Invoke(new TezChannelsDisconnectedEventArgs(reason)));
+            TriggerReconnect();
         }
 
         // ── reconnection ──────────────────────────────────────────────
 
         void TriggerReconnect()
         {
-            if (!_config.AutoReconnect || _reconnecting || _disposing) return;
-
-            if (_reconnectAttempts >= _config.MaxReconnectAttempts)
+            lock (_stateLock)
             {
-                LogError($"Max reconnect attempts ({_config.MaxReconnectAttempts}) reached");
-                _mainThreadCallbacks.Enqueue(() =>
-                    Disconnected?.Invoke(new TezChannelsDisconnectedEventArgs("max reconnect attempts")));
-                return;
+                if (!_config.AutoReconnect || _reconnecting || _disposing) return;
+                _reconnecting = true;
             }
-
-            _reconnecting = true;
             _ = ReconnectAsync();
         }
 
         async Task ReconnectAsync()
         {
-            while (_config.AutoReconnect && !_disposing
-                && _reconnectAttempts < _config.MaxReconnectAttempts)
+            int session = _session;
+            while (session == _session)
             {
+                int attempt;
+                lock (_stateLock)
+                {
+                    // The count restarts with the next welcome, not with the bare
+                    // connection, so a server that accepts and hangs up is not hammered.
+                    if (_reconnectAttempts >= _config.MaxReconnectAttempts) break;
+                    attempt = ++_reconnectAttempts;
+                }
+
                 float delay = Math.Min(
-                    _config.ReconnectBaseDelaySec * Mathf.Pow(2, _reconnectAttempts),
+                    _config.ReconnectBaseDelaySec * Mathf.Pow(2, attempt - 1),
                     _config.ReconnectMaxDelaySec);
 
-                Log($"Reconnecting in {delay:F1}s (attempt {_reconnectAttempts + 1}/{_config.MaxReconnectAttempts})...");
+                Log($"Reconnecting in {delay:F1}s (attempt {attempt}/{_config.MaxReconnectAttempts})...");
                 await Task.Delay(TimeSpan.FromSeconds(delay));
+                if (session != _session) return;
 
-                if (_disposing) return;
-
-                try
+                string error = await TryOpen();
+                if (error == null)
                 {
-                    _cts?.Cancel();
-                    _cts?.Dispose();
-                    _ws?.Dispose();
-
-                    _cts = new CancellationTokenSource();
-                    _ws = new ClientWebSocket();
-
-                    await _ws.ConnectAsync(new Uri(_config.Endpoint), _cts.Token);
-
-                    _connected = true;
-                    _reconnecting = false;
-                    _reconnectAttempts = 0;
-                    _socketId = null;
-
-                    Log("Reconnected successfully");
-
-                    _ = ReceiveLoop(_cts.Token);
-                    await ResubscribeChannels();
-                    return;
+                    lock (_stateLock) _reconnecting = false;
+                    // Lost again before the flag was cleared: that loss found it set.
+                    if (!_connected) TriggerReconnect();
+                    return; // the welcome subscribes the channels again
                 }
-                catch (Exception e)
-                {
-                    _reconnectAttempts++;
-                    LogError($"Reconnect attempt {_reconnectAttempts} failed: {e.Message}");
-                }
+                if (session != _session) return;
+                LogError($"Reconnect attempt {attempt} failed: {error}");
             }
 
-            _reconnecting = false;
-            LogError("Reconnection failed after all attempts");
+            if (session != _session) return;
+            lock (_stateLock) _reconnecting = false;
+            LogError($"Reconnection failed after {_config.MaxReconnectAttempts} attempts");
             _mainThreadCallbacks.Enqueue(() =>
                 Disconnected?.Invoke(new TezChannelsDisconnectedEventArgs("reconnect failed")));
         }
 
-        async Task ResubscribeChannels()
+        /// <summary>Send every remembered channel on a connection that just became ready.</summary>
+        void SubscribeWanted()
         {
-            await Task.Delay(500);
-
-            var channels = new List<string>(_subscribedChannels.Keys);
-            foreach (var ch in channels)
-                _subscribedChannels[ch] = false;
-
-            foreach (string channel in channels)
+            var channels = new List<string>();
+            lock (_stateLock)
             {
-                if (!IsConnected) return;
-                Log($"Re-subscribing to {channel}");
-                await Subscribe(channel);
-                await Task.Delay(200);
+                foreach (var entry in _subscriptions)
+                    if (entry.Value == SubscriptionState.Wanted) channels.Add(entry.Key);
             }
+            foreach (string channel in channels)
+                _ = Subscribe(channel);
         }
 
         // ── message handling ──────────────────────────────────────────
@@ -577,13 +608,15 @@ namespace Tez.Channels
                 switch (msg.type)
                 {
                     case "welcome":
+                        lock (_stateLock) _reconnectAttempts = 0;
                         _socketId = msg.socket_id;
                         Log($"Connected with socket_id: {_socketId}");
                         Connected?.Invoke(new TezChannelsConnectedEventArgs(_socketId));
+                        SubscribeWanted();
                         break;
 
                     case "ping":
-                        SendPong();
+                        Send(new Dictionary<string, object> { ["v"] = 1, ["type"] = "pong" });
                         break;
 
                     case "pong":
@@ -591,11 +624,15 @@ namespace Tez.Channels
 
                     case "subscribed":
                     {
-                        if (_subscribedChannels.ContainsKey(msg.channel))
-                            _subscribedChannels[msg.channel] = true;
+                        lock (_stateLock)
+                        {
+                            if (string.IsNullOrEmpty(msg.channel) || !_subscriptions.ContainsKey(msg.channel))
+                                break; // unsubscribed in the meantime
+                            _subscriptions[msg.channel] = SubscriptionState.Confirmed;
+                        }
                         Log($"Subscription confirmed for {msg.channel}");
                         Subscribed?.Invoke(new TezChannelsSubscribedEventArgs(msg.channel));
-                        if (!string.IsNullOrEmpty(msg.channel) && msg.channel.StartsWith("presence-"))
+                        if (msg.channel.StartsWith("presence-", StringComparison.Ordinal))
                             ApplyPresenceSnapshot(message, msg.channel);
                         break;
                     }
@@ -612,7 +649,7 @@ namespace Tez.Channels
                         }
                         var args = new TezChannelsMemberEventArgs(
                             msg.channel, msg.user_id,
-                            joined ? ExtractJsonField(message, "user_info") : null,
+                            joined ? TezJson.GetField(message, "user_info") : null,
                             joined, msg.revision);
                         if (joined) MemberJoined?.Invoke(args);
                         else MemberLeft?.Invoke(args);
@@ -627,13 +664,21 @@ namespace Tez.Channels
 
                     case "event":
                     {
-                        string eventData = ExtractJsonField(message, "data");
+                        string eventData = TezJson.GetField(message, "data");
                         DispatchEvent(msg.channel, msg.@event, eventData);
                         break;
                     }
 
                     case "error":
                         LogError($"Server error: code={msg.code ?? "unknown"}, message={msg.message ?? "none"}");
+                        lock (_stateLock)
+                        {
+                            // Rejected: forget it, so a later Subscribe call tries again.
+                            if (!string.IsNullOrEmpty(msg.channel)
+                                && _subscriptions.TryGetValue(msg.channel, out var state)
+                                && state == SubscriptionState.Pending)
+                                _subscriptions.Remove(msg.channel);
+                        }
                         ErrorReceived?.Invoke(new TezChannelsErrorEventArgs(
                             msg.code ?? "unknown", msg.message ?? "unknown", msg.channel));
                         break;
@@ -658,7 +703,7 @@ namespace Tez.Channels
             EventReceived?.Invoke(args);
 
             if (_eventHandlers.TryGetValue(channel, out var handlers)
-                && handlers.TryGetValue(eventName, out var callback))
+                && handlers.TryGetValue(eventName ?? "", out var callback))
             {
                 callback?.Invoke(data);
             }
@@ -671,7 +716,7 @@ namespace Tez.Channels
 
             if (altChannel != channel
                 && _eventHandlers.TryGetValue(altChannel, out var altHandlers)
-                && altHandlers.TryGetValue(eventName, out var altCallback))
+                && altHandlers.TryGetValue(eventName ?? "", out var altCallback))
             {
                 altCallback?.Invoke(data);
             }
@@ -679,107 +724,32 @@ namespace Tez.Channels
 
         // ── send helpers ──────────────────────────────────────────────
 
-        async Task SendMessage(string message)
+        /// <summary>Send one frame. Failures are logged; the receive loop handles the loss.</summary>
+        void Send(Dictionary<string, object> frame)
         {
-            if (_ws == null || _ws.State != WebSocketState.Open)
+            var ws = _ws;
+            if (ws == null || ws.State != WebSocketState.Open)
             {
-                LogError("Cannot send: WebSocket not open");
+                LogError($"Cannot send {frame["type"]}: WebSocket not open");
                 return;
             }
 
             try
             {
-                byte[] bytes = Encoding.UTF8.GetBytes(message);
+                byte[] bytes = Encoding.UTF8.GetBytes(TezJson.Serialize(frame));
                 lock (_sendLock)
                 {
-                    _ws.SendAsync(new ArraySegment<byte>(bytes), WebSocketMessageType.Text,
-                        true, _cts.Token).GetAwaiter().GetResult();
+                    ws.SendAsync(new ArraySegment<byte>(bytes), WebSocketMessageType.Text,
+                        true, CancellationToken.None).GetAwaiter().GetResult();
                 }
-                Log($"Sent: {message}");
+                // Never log the frame itself: subscribe frames carry grants.
+                frame.TryGetValue("channel", out object channel);
+                Log($"Sent {frame["type"]} {channel}");
             }
             catch (Exception e)
             {
                 LogError($"Send failed: {e.Message}");
             }
-        }
-
-        void SendPong()
-        {
-            if (!_connected || _ws == null || _ws.State != WebSocketState.Open) return;
-
-            try
-            {
-                byte[] bytes = Encoding.UTF8.GetBytes("{\"v\":1,\"type\":\"pong\"}");
-                lock (_sendLock)
-                {
-                    _ws.SendAsync(new ArraySegment<byte>(bytes), WebSocketMessageType.Text,
-                        true, _cts.Token).GetAwaiter().GetResult();
-                }
-            }
-            catch (Exception e)
-            {
-                LogError($"Pong send failed: {e.Message}");
-            }
-        }
-
-        // ── JSON helpers ──────────────────────────────────────────────
-
-        static string ExtractJsonField(string json, string fieldName)
-        {
-            string key = $"\"{fieldName}\"";
-            int keyIndex = json.IndexOf(key);
-            if (keyIndex < 0) return null;
-
-            int colonIndex = json.IndexOf(':', keyIndex + key.Length);
-            if (colonIndex < 0) return null;
-
-            int valueStart = colonIndex + 1;
-            while (valueStart < json.Length && char.IsWhiteSpace(json[valueStart]))
-                valueStart++;
-
-            if (valueStart >= json.Length) return null;
-
-            char startChar = json[valueStart];
-
-            if (startChar == '"')
-            {
-                int i = valueStart + 1;
-                while (i < json.Length)
-                {
-                    if (json[i] == '\\') { i += 2; continue; }
-                    if (json[i] == '"') break;
-                    i++;
-                }
-                return json.Substring(valueStart + 1, i - valueStart - 1);
-            }
-
-            if (startChar == '{' || startChar == '[')
-            {
-                char open = startChar;
-                char close = open == '{' ? '}' : ']';
-                int depth = 1;
-                int i = valueStart + 1;
-                bool inString = false;
-
-                while (i < json.Length && depth > 0)
-                {
-                    char c = json[i];
-                    if (c == '\\' && inString) { i += 2; continue; }
-                    if (c == '"') inString = !inString;
-                    if (!inString)
-                    {
-                        if (c == open) depth++;
-                        else if (c == close) depth--;
-                    }
-                    i++;
-                }
-                return json.Substring(valueStart, i - valueStart);
-            }
-
-            int end = valueStart;
-            while (end < json.Length && json[end] != ',' && json[end] != '}' && json[end] != ']')
-                end++;
-            return json.Substring(valueStart, end - valueStart).Trim();
         }
 
         // ── logging ───────────────────────────────────────────────────
@@ -802,7 +772,6 @@ namespace Tez.Channels
         {
             public string type;
             public string @event;
-            public string data;
             public string channel;
             public string socket_id;
             public string user_id;
