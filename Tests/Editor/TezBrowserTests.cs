@@ -177,6 +177,70 @@ namespace Tez.Tests
         }
 
         [Test]
+        public void SessionOfALateHelloIsTakenOverAndItsRoomRejoined()
+        {
+            Start();
+            Open();
+            var peers = new List<uint>();
+            _client.Connected += e => peers.Add(e.PeerId);
+            int Joins() => _socket.Datagrams.Count(k => k == TezMsgKind.JoinRoom);
+            _socket.Welcome(7);
+            _client.Pump();
+
+            // The JoinRoom sent after the first Welcome is still on its way.
+            _socket.Welcome(8);
+            _client.Pump();
+            Assert.AreEqual(8, _client.PeerId);
+            Assert.AreEqual(1, Joins());
+            _socket.Datagram(TezMsgKind.RoomJoined, 1, BitConverter.GetBytes(5u));
+            _client.Pump();
+            Assert.AreEqual(TezClientState.JoinedRoom, _client.State);
+
+            // It was already answered: the new session is in no room.
+            _socket.Welcome(9);
+            _client.Pump();
+            Assert.AreEqual(TezClientState.Connected, _client.State);
+            Assert.AreEqual(2, Joins());
+            CollectionAssert.AreEqual(new uint[] { 7, 8, 9 }, peers);
+
+            _socket.Welcome(9); // an echo changes nothing
+            _client.Pump();
+            Assert.AreEqual(3, peers.Count);
+        }
+
+        [Test]
+        public void SlowLinksWaitTwoRoundTripsBeforeResending()
+        {
+            Start();
+            Open();
+            Thread.Sleep(200); // the Welcome takes 200 ms
+            _socket.Welcome(7);
+            _client.Pump();
+            int Joins() => _socket.Datagrams.Count(k => k == TezMsgKind.JoinRoom);
+            Thread.Sleep(280);
+            _client.Pump();
+            Assert.AreEqual(1, Joins());
+            Thread.Sleep(250);
+            _client.Pump();
+            Assert.AreEqual(2, Joins());
+        }
+
+        [Test]
+        public void PacketTooOldForTheBitmaskIsAckedOnItsOwn()
+        {
+            var tracker = new TezAckTracker();
+            tracker.Observe(40);
+            tracker.Observe(8);
+            tracker.GetAck(8, out uint seq, out uint mask);
+            Assert.AreEqual(8, seq);
+            Assert.AreEqual(1, mask);
+            tracker.Observe(9);
+            tracker.GetAck(9, out seq, out mask);
+            Assert.AreEqual(40, seq);
+            Assert.AreEqual(0x80000001u, mask);
+        }
+
+        [Test]
         public void DisposeClosesTheSocket()
         {
             Start();

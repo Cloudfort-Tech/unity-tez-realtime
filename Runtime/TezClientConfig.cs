@@ -62,7 +62,7 @@ namespace Tez
         /// <summary>Time without a RoomJoined reply after which JoinFailed fires (server rejects only full rooms).</summary>
         public float JoinTimeoutSec = 5f;
 
-        /// <summary>Resend interval for reliable messages the server has not acked.</summary>
+        /// <summary>Shortest resend delay for reliable messages the server has not acked; slow links wait two round trips.</summary>
         public float RetransmitIntervalSec = 0.2f;
 
         /// <summary>Resends per reliable message before it is dropped.</summary>

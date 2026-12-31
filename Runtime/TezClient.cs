@@ -41,7 +41,8 @@ namespace Tez
     /// - Reliable server packets are acked immediately (cumulative bitmask),
     ///   stopping the server's 200 ms retransmission loop.
     /// - Pings flow every ~2 s; the server evicts peers silent for 10 s.
-    /// - Reliable client messages are resent every 200 ms until the server
+    /// - Reliable client messages are resent (after 200 ms, or two round
+    ///   trips on slow links) until the server
     ///   acks them; a server packet received twice is delivered once.
     /// - JoinRoom retries on timeout (the server only rejects full rooms,
     ///   and re-joining as an existing member is idempotent).
@@ -131,7 +132,7 @@ namespace Tez
         readonly Stack<TezSnapshotData> _snapshotPool = new Stack<TezSnapshotData>(16);
 
         readonly TezAckTracker _ackTracker = new TezAckTracker();
-        readonly byte[] _recvBuf = new byte[2048];
+        readonly byte[] _recvBuf = new byte[65536]; // snapshots of large rooms exceed one MTU
         TezMessage _recvMsg; // reused, like _recvBuf
         readonly byte[] _sendBuf = new byte[TezWire.MaxPacketSize];
         readonly object _sendLock = new object();
@@ -145,6 +146,8 @@ namespace Tez
         // Network-thread-owned timing (monotonic seconds since construction).
         double _connectStartedAt;
         double _helloSentAt = -1;
+        double _firstHelloAt = -1; // -1 = no unanswered Hello
+        double _resendRtt; // round trip that resends allow for; rises at once, falls slowly
         double _lastServerPacketAt;
         double _lastPingSentAt = -1;
         int _redirects;
@@ -348,6 +351,7 @@ namespace Tez
             switch (rec.Type)
             {
                 case TezEventType.Connected:
+                    World.Clear(); // players of an earlier session
                     Connected?.Invoke(new TezConnectedEventArgs(rec.PeerId, unchecked((byte)rec.Kind)));
                     break;
 
@@ -639,6 +643,7 @@ namespace Tez
         /// <summary>Send the first Hello now, or leave it to RunTimers when a polled transport is not ready yet.</summary>
         void BeginHandshake()
         {
+            _firstHelloAt = -1;
             if (_polled == null || _polled.IsReady)
             {
                 SendHello();
@@ -725,14 +730,14 @@ namespace Tez
             }
             _lastServerPacketAt = now;
 
-            if (msg.Kind == TezMsgKind.Welcome)
+            if (msg.Kind == TezMsgKind.Welcome && !(IsOnline && msg.PeerId == PeerId))
             {
-                _ackTracker.Reset(); // the server's sequence space restarts
+                _ackTracker.Reset(); // a new session restarts the server's sequence space
             }
             if (msg.Seq != 0)
             {
                 bool fresh = _ackTracker.Observe(msg.Seq);
-                SendAck();
+                SendAck(msg.Seq);
                 if (!fresh)
                 {
                     return; // resent packet, already delivered
@@ -762,7 +767,9 @@ namespace Tez
                     break;
 
                 case TezMsgKind.Pong:
-                    Volatile.Write(ref _rttSec, (float)((now * 1_000_000.0 - msg.PingToken) / 1_000_000.0));
+                    double rtt = (now * 1_000_000.0 - msg.PingToken) / 1_000_000.0;
+                    Volatile.Write(ref _rttSec, (float)rtt);
+                    _resendRtt = Math.Max(rtt, _resendRtt * 0.7);
                     break;
 
                 case TezMsgKind.Ack:
@@ -773,21 +780,31 @@ namespace Tez
 
         void HandleWelcome(ref TezMessage msg, double now)
         {
+            if (IsOnline)
+            {
+                if (msg.PeerId != PeerId)
+                {
+                    AdoptNewSession(msg.PeerId, msg.TickRate);
+                }
+                return;
+            }
             if (State != TezClientState.Connecting)
             {
-                return; // Re-handshake echoes: keep the first assignment.
+                return;
             }
 
+            // Includes any lost Hello, so it can be far too long: capped until the first Pong.
+            if (_firstHelloAt >= 0)
+            {
+                _resendRtt = Math.Min(now - _firstHelloAt, 1.0);
+            }
+            _firstHelloAt = -1;
             PeerId = msg.PeerId;
             TickRate = msg.TickRate;
             _lastServerPacketAt = now;
             SetState(TezClientState.Connected);
 
-            var rec = TakeRecord();
-            rec.Type = TezEventType.Connected;
-            rec.PeerId = msg.PeerId;
-            rec.Kind = msg.TickRate;
-            _events.Enqueue(rec);
+            EnqueueConnected();
             Log($"connected as peer {PeerId} (tick rate {TickRate}/s)");
 
             ForgetPending(roomRequestsOnly: false); // meant for an earlier session
@@ -797,6 +814,39 @@ namespace Tez
                 _joinAttempts = 0;
                 if (_pendingRoomName != null)
                 {
+                    SendJoin();
+                }
+            }
+        }
+
+        void EnqueueConnected()
+        {
+            var rec = TakeRecord();
+            rec.Type = TezEventType.Connected;
+            rec.PeerId = PeerId;
+            rec.Kind = TickRate;
+            _events.Enqueue(rec);
+        }
+
+        /// <summary>
+        /// A retried Hello that reached the server late replaced our session:
+        /// only the newest peer id is alive, and it is in no room unless a
+        /// JoinRoom is still on its way.
+        /// </summary>
+        void AdoptNewSession(uint peerId, byte tickRate)
+        {
+            Log($"session replaced: peer {PeerId} is now {peerId}");
+            PeerId = peerId;
+            TickRate = tickRate;
+            SetState(TezClientState.Connected);
+            EnqueueConnected();
+            lock (_roomLock)
+            {
+                _joinedRoomId = 0;
+                _joinedRoomName = null;
+                if (_pendingRoomName != null && _joinSentAt <= 0 && !_joinRequestPending)
+                {
+                    _joinAttempts = 0;
                     SendJoin();
                 }
             }
@@ -1042,12 +1092,14 @@ namespace Tez
 
         void ResendPending(double now)
         {
+            // Resending before the ack can be back only sends the message twice.
+            double delay = Math.Max(_config.RetransmitIntervalSec, 2 * _resendRtt);
             lock (_sendLock)
             {
                 foreach (var entry in _pending)
                 {
                     var pending = entry.Value;
-                    if (now - pending.SentAt < _config.RetransmitIntervalSec)
+                    if (now - pending.SentAt < delay)
                     {
                         continue;
                     }
@@ -1127,6 +1179,10 @@ namespace Tez
             m.TokenLength = _config.Token?.Length ?? 0;
             SendEncoded(ref m, 0);
             _helloSentAt = _clock.Elapsed.TotalSeconds;
+            if (_firstHelloAt < 0)
+            {
+                _firstHelloAt = _helloSentAt;
+            }
         }
 
         void SendPing(double now)
@@ -1138,12 +1194,9 @@ namespace Tez
             _lastPingSentAt = now;
         }
 
-        void SendAck()
+        void SendAck(uint received)
         {
-            if (!_ackTracker.TryGetAck(out uint seq, out uint mask))
-            {
-                return;
-            }
+            _ackTracker.GetAck(received, out uint seq, out uint mask);
             var m = default(TezMessage);
             m.Kind = TezMsgKind.Ack;
             m.AckSeq = seq;

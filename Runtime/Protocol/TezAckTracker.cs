@@ -58,6 +58,17 @@ namespace Tez.Protocol
             System.Array.Clear(_seen, 0, _seen.Length);
         }
 
+        /// <summary>
+        /// The ack to send for a packet just observed. One too old for the
+        /// bitmask is acked on its own, or the server would never see it acked.
+        /// </summary>
+        public void GetAck(uint received, out uint seq, out uint bitmask)
+        {
+            bool tooOld = received < _highest && _highest - received >= TezWire.AckWindow;
+            seq = tooOld ? received : _highest;
+            bitmask = tooOld ? 1 : _mask;
+        }
+
         /// <summary>The ack to send, if any reliable packet has been observed.</summary>
         public bool TryGetAck(out uint seq, out uint bitmask)
         {

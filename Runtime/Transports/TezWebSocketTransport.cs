@@ -18,8 +18,7 @@ namespace Tez.Transports
     ///
     /// Framing contract with the bridge (mirrors the JS SDK's
     /// <c>WebSocketTunnelTransport</c>):
-    /// - Binary frame = exactly one raw Tez datagram, unmodified (max 1400
-    ///   bytes, the protocol cap).
+    /// - Binary frame = exactly one raw Tez datagram, unmodified.
     /// - Text frame = application control channel (JSON). Only
     ///   <c>{"type":"tez:repoint",...}</c> replies are interpreted (see
     ///   <see cref="Repoint"/>); every other text frame is ignored.
