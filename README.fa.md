@@ -60,9 +60,17 @@ https://github.com/Cloudfort-Tech/unity-tez-realtime.git#v0.1.1
 
 یا پکیج UPM را نصب کنید یا فایل `.unitypackage` را، نه هر دو؛ محتوایشان یکی است.
 
-**WebGL پشتیبانی نمی‌شود**، چون SDK به thread و سوکت‌های `System.Net` نیاز دارد که
-مرورگر ندارد. برای بازی مرورگری از
-[SDK جاوااسکریپت](https://github.com/Cloudfort-Tech/js-udp-tez) استفاده کنید.
+**WebGL** همیشه از مسیر WebSocket وصل می‌شود، چون مرورگر UDP ندارد. **Ws Url** را
+روی پل خودتان بگذارید؛ `Host` و `Port` استفاده نمی‌شوند. Channels هم کار می‌کند.
+
+- صفحه‌ای که با `https://` باز شده فقط به آدرس `wss://` وصل می‌شود.
+- سرور `BroadcastingAuthUrl` باید origin صفحه را مجاز کند (CORS).
+- مرورگر تب پنهان را متوقف می‌کند و موتور کلاینتی را که ۱۰ ثانیه ساکت باشد حذف
+  می‌کند. رویداد `Disconnected` را مدیریت کنید، مثلاً با صدا زدن
+  `TezManager.Instance.Connect()` وقتی تب دوباره دیده شد.
+- بدون `TezManager`، در هر فریم `client.Pump()` را صدا بزنید؛ در WebGL کار شبکه هم
+  همان‌جا انجام می‌شود.
+
 روی شبکه‌هایی که UDP بسته است، در `TezManager` مقدار **Protocol** را `WebSocket`
 بگذارید.
 
@@ -173,7 +181,7 @@ NAT/gate)، `TezPlayerVisuals.cs`.
 
 - **Editor**: با Play به `tez-server` محلی یا هاست‌شده وصل شوید.
 - **دسکتاپ، Android و iOS**: با Mono یا IL2CPP، بدون تنظیم اضافه.
-- **WebGL**: پشتیبانی نمی‌شود.
+- **WebGL**: از طریق پل کار می‌کند؛ توضیح بالا را ببینید.
 
 ## تست‌ها
 
@@ -189,7 +197,7 @@ Edit Mode اجراشان کنید. رفتار ارسال و دریافت کلا�
   می‌گرفت)؛ پیام‌های reliable تا رسیدن ack دوباره ارسال می‌شوند و تکراری تحویل
   نمی‌شوند؛ شکست در تعویض اتاق شما را در اتاق قبلی نگه می‌دارد؛ `SendData` JSON
   معتبر می‌سازد؛ Channels بعد از reconnect دوباره عضو کانال‌ها می‌شود؛
-  `TezManager.Token` اضافه شد.
+  `TezManager.Token` و پشتیبانی WebGL از طریق پل اضافه شد.
 - **سرویس Channels (تازه‌ترین، مهر ۱۴۰۵ / اکتبر ۲۰۲۶)**:
   `Runtime/Channels/*` — pub/sub روی WebSocket با reconnect خودکار و backoff،
   config/manager/events مستقل و نمونهٔ ChatAndEvents.

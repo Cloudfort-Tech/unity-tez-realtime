@@ -48,7 +48,9 @@ namespace Tez
     ///
     /// Threading model: a dedicated network thread owns the transport and
     /// the decode path; <see cref="Pump"/> must be called on the main
-    /// thread every frame to apply snapshots and dispatch events. Input and
+    /// thread every frame to apply snapshots and dispatch events. In WebGL
+    /// players, which have no threads, Pump does the network work too (see
+    /// <see cref="ITezPolledTransport"/>). Input and
     /// snapshots are allocation-free (pooled event and snapshot records,
     /// reused decode buffers).
     ///
@@ -120,6 +122,7 @@ namespace Tez
 
         readonly TezClientConfig _config;
         readonly ITezTransport _transport;
+        readonly ITezPolledTransport _polled; // _transport, if Pump does the network work; else null
         readonly Stopwatch _clock = Stopwatch.StartNew();
         readonly ConcurrentQueue<TezEventRecord> _events = new ConcurrentQueue<TezEventRecord>();
         readonly object _recordPoolLock = new object();
@@ -129,6 +132,7 @@ namespace Tez
 
         readonly TezAckTracker _ackTracker = new TezAckTracker();
         readonly byte[] _recvBuf = new byte[2048];
+        TezMessage _recvMsg; // reused, like _recvBuf
         readonly byte[] _sendBuf = new byte[TezWire.MaxPacketSize];
         readonly object _sendLock = new object();
         readonly Dictionary<uint, PendingReliable> _pending = new Dictionary<uint, PendingReliable>(); // guarded by _sendLock
@@ -267,17 +271,33 @@ namespace Tez
         /// is null the default is picked from <see cref="TezClientConfig.Protocol"/>:
         /// <see cref="TezUdpTransport"/> (default) or
         /// <see cref="TezWebSocketTransport"/> over
-        /// <see cref="TezClientConfig.WsUrl"/>. An explicit transport always wins.
+        /// <see cref="TezClientConfig.WsUrl"/>; in a WebGL player it is always
+        /// <see cref="TezBrowserTransport"/> over that URL. An explicit
+        /// transport always wins.
         /// </summary>
         public TezClient(TezClientConfig config, ITezTransport transport = null)
         {
             _config = config ?? throw new ArgumentNullException(nameof(config));
-            _transport = transport ?? (config.Protocol == TezProtocol.WebSocket
-                ? new TezWebSocketTransport(config.WsUrl)
-                : (ITezTransport)new TezUdpTransport());
+            _transport = transport ?? CreateTransport(config);
+            _polled = _transport as ITezPolledTransport;
         }
 
-        /// <summary>Open the transport and start the network thread.</summary>
+        static ITezTransport CreateTransport(TezClientConfig config)
+        {
+#if UNITY_WEBGL && !UNITY_EDITOR
+            if (config.Protocol != TezProtocol.WebSocket)
+            {
+                Debug.LogWarning($"[Tez] Browsers have no UDP; connecting through the bridge at {config.WsUrl} instead.");
+            }
+            return new TezBrowserTransport(config.WsUrl);
+#else
+            return config.Protocol == TezProtocol.WebSocket
+                ? new TezWebSocketTransport(config.WsUrl)
+                : (ITezTransport)new TezUdpTransport();
+#endif
+        }
+
+        /// <summary>Open the transport and start the network thread, if the transport uses one.</summary>
         public void Connect()
         {
             if (State != TezClientState.Idle)
@@ -290,6 +310,12 @@ namespace Tez
             _connectStartedAt = _clock.Elapsed.TotalSeconds;
             _lastServerPacketAt = _connectStartedAt;
             _pendingRoomName = string.IsNullOrEmpty(_config.Room) ? null : _config.Room;
+
+            if (_polled != null)
+            {
+                OpenTransport();
+                return;
+            }
 
             _thread = new Thread(NetworkLoop)
             {
@@ -306,6 +332,10 @@ namespace Tez
         /// </summary>
         public void Pump()
         {
+            if (_polled != null && _running)
+            {
+                PollNetwork();
+            }
             while (_events.TryDequeue(out var rec))
             {
                 Dispatch(rec);
@@ -591,17 +621,66 @@ namespace Tez
 
         // ── network thread ───────────────────────────────────────────────
 
-        void NetworkLoop()
+        bool OpenTransport()
         {
-            var msg = default(TezMessage);
             try
             {
                 _transport.Open(_config.Host, _config.Port);
-                SendHello();
+                BeginHandshake();
+                return true;
             }
             catch (Exception e)
             {
                 EnqueueDisconnected(TezDisconnectReason.TransportError, e.Message);
+                return false;
+            }
+        }
+
+        /// <summary>Send the first Hello now, or leave it to RunTimers when a polled transport is not ready yet.</summary>
+        void BeginHandshake()
+        {
+            if (_polled == null || _polled.IsReady)
+            {
+                SendHello();
+            }
+            else
+            {
+                _helloSentAt = double.NegativeInfinity;
+            }
+        }
+
+        /// <summary>One pass of the network work on the main thread, for polled transports.</summary>
+        void PollNetwork()
+        {
+            // The cap keeps a flood from freezing the frame; the rest waits for the next one.
+            for (int budget = 1024; budget > 0 && _running; budget--)
+            {
+                int n;
+                try
+                {
+                    n = _transport.Receive(_recvBuf);
+                }
+                catch (Exception e)
+                {
+                    EnqueueDisconnected(TezDisconnectReason.TransportError, e.Message);
+                    return;
+                }
+                if (n == 0)
+                {
+                    break;
+                }
+                HandlePacket(n, _clock.Elapsed.TotalSeconds);
+            }
+            if (_running)
+            {
+                RunTimers(_clock.Elapsed.TotalSeconds);
+            }
+        }
+
+        void NetworkLoop()
+        {
+            if (!OpenTransport())
+            {
                 return;
             }
 
@@ -624,70 +703,71 @@ namespace Tez
 
                 double now = _clock.Elapsed.TotalSeconds;
 
-                if (n == 0)
+                if (n > 0)
                 {
-                    RunTimers(now);
-                    continue;
+                    HandlePacket(n, now);
                 }
-
-                Interlocked.Increment(ref _packetsIn);
-                Interlocked.Add(ref _bytesIn, n);
-
-                var err = TezCodec.Decode(_recvBuf, n, ref msg);
-                if (err != TezDecodeError.None)
-                {
-                    Interlocked.Increment(ref _decodeErrors);
-                    continue;
-                }
-                _lastServerPacketAt = now;
-
-                if (msg.Kind == TezMsgKind.Welcome)
-                {
-                    _ackTracker.Reset(); // the server's sequence space restarts
-                }
-                if (msg.Seq != 0)
-                {
-                    bool fresh = _ackTracker.Observe(msg.Seq);
-                    SendAck();
-                    if (!fresh)
-                    {
-                        RunTimers(now);
-                        continue; // resent packet, already delivered
-                    }
-                }
-
-                switch (msg.Kind)
-                {
-                    case TezMsgKind.Welcome:
-                        HandleWelcome(ref msg, now);
-                        break;
-
-                    case TezMsgKind.RoomJoined:
-                        HandleRoomJoined(ref msg);
-                        break;
-
-                    case TezMsgKind.StateDelta:
-                        EnqueueSnapshot(ref msg, now);
-                        break;
-
-                    case TezMsgKind.Event:
-                        HandleEvent(ref msg);
-                        break;
-
-                    case TezMsgKind.RoomRedirect:
-                        HandleRoomRedirect(ref msg);
-                        break;
-
-                    case TezMsgKind.Pong:
-                        Volatile.Write(ref _rttSec, (float)((now * 1_000_000.0 - msg.PingToken) / 1_000_000.0));
-                        break;
-
-                    case TezMsgKind.Ack:
-                        ForgetAcked(msg.AckSeq, msg.AckBitmask);
-                        break;
-                }
-
                 RunTimers(now);
+            }
+        }
+
+        void HandlePacket(int n, double now)
+        {
+            Interlocked.Increment(ref _packetsIn);
+            Interlocked.Add(ref _bytesIn, n);
+
+            var err = TezCodec.Decode(_recvBuf, n, ref _recvMsg);
+            ref TezMessage msg = ref _recvMsg;
+            if (err != TezDecodeError.None)
+            {
+                Interlocked.Increment(ref _decodeErrors);
+                return;
+            }
+            _lastServerPacketAt = now;
+
+            if (msg.Kind == TezMsgKind.Welcome)
+            {
+                _ackTracker.Reset(); // the server's sequence space restarts
+            }
+            if (msg.Seq != 0)
+            {
+                bool fresh = _ackTracker.Observe(msg.Seq);
+                SendAck();
+                if (!fresh)
+                {
+                    return; // resent packet, already delivered
+                }
+            }
+
+            switch (msg.Kind)
+            {
+                case TezMsgKind.Welcome:
+                    HandleWelcome(ref msg, now);
+                    break;
+
+                case TezMsgKind.RoomJoined:
+                    HandleRoomJoined(ref msg);
+                    break;
+
+                case TezMsgKind.StateDelta:
+                    EnqueueSnapshot(ref msg, now);
+                    break;
+
+                case TezMsgKind.Event:
+                    HandleEvent(ref msg);
+                    break;
+
+                case TezMsgKind.RoomRedirect:
+                    HandleRoomRedirect(ref msg);
+                    break;
+
+                case TezMsgKind.Pong:
+                    Volatile.Write(ref _rttSec, (float)((now * 1_000_000.0 - msg.PingToken) / 1_000_000.0));
+                    break;
+
+                case TezMsgKind.Ack:
+                    ForgetAcked(msg.AckSeq, msg.AckBitmask);
+                    break;
             }
         }
 
@@ -842,7 +922,7 @@ namespace Tez
                 }
                 _connectStartedAt = _clock.Elapsed.TotalSeconds;
                 SetState(TezClientState.Connecting);
-                SendHello();
+                BeginHandshake();
             }
         }
 
@@ -899,7 +979,10 @@ namespace Tez
                             $"no Welcome within {_config.HandshakeTimeoutSec:F0}s");
                         return;
                     }
-                    SendHello();
+                    if (_polled == null || _polled.IsReady)
+                    {
+                        SendHello();
+                    }
                 }
                 return;
             }

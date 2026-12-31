@@ -21,8 +21,8 @@ namespace Tez
         /// <see cref="Host"/>:<see cref="Port"/>;
         /// <see cref="TezProtocol.WebSocket"/> tunnels the very same
         /// datagrams through a TezBridge over TCP
-        /// (<see cref="WsUrl"/>), for networks that block UDP. WebGL builds
-        /// are not supported by either.
+        /// (<see cref="WsUrl"/>), for networks that block UDP. WebGL
+        /// players always use the latter: browsers have no UDP.
         /// </summary>
         public TezProtocol Protocol = TezProtocol.Udp;
 

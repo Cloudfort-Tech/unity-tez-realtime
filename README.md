@@ -83,9 +83,19 @@ in code):
   e.g. `wss://tez.cloudfort.ir/tez`. Use this on networks that
   block UDP.
 
-**WebGL is not supported.** Both transports and Channels need threads or
-`System.Net` sockets, which browsers do not offer. For browser games use the
-[JS SDK](https://github.com/Cloudfort-Tech/js-udp-tez).
+### WebGL
+
+WebGL players always use the WebSocket path, whatever **Protocol** says,
+because browsers have no UDP. Set **Ws Url** to your bridge; `Host` and `Port`
+are not used. Channels work too.
+
+- A page served over `https://` can only open `wss://` URLs.
+- Your `BroadcastingAuthUrl` server must allow the page's origin (CORS).
+- Browsers pause hidden tabs, and the engine drops a peer that is silent for
+  10 s. Handle `Disconnected`, for example by calling
+  `TezManager.Instance.Connect()` when the tab is visible again.
+- Without `TezManager`, call `client.Pump()` every frame: in WebGL it also does
+  the network work.
 
 ## Quick start
 
@@ -196,7 +206,7 @@ diagnostics), `TezPlayerVisuals.cs`.
 
 - **Editor**: press Play against a local or hosted `tez-server`.
 - **Desktop, Android, iOS**: Mono or IL2CPP, no extra settings.
-- **WebGL**: not supported, see above.
+- **WebGL**: works through a bridge, see [WebGL](#webgl) above.
 
 ## Tests
 
@@ -212,7 +222,8 @@ change breaks there before it breaks on the wire.
   package); reliable messages are resent until acked and never delivered twice;
   a failed room switch keeps the old room; `SendData` writes valid JSON;
   Channels subscribe again after a reconnect, retry a failed first connect and
-  deliver unescaped text; `TezManager.Token`; WebGL documented as unsupported.
+  deliver unescaped text; `TezManager.Token`; WebGL support through the
+  bridge.
 - **v0.1.0 (Dec 2026)**: repo repackaged as a UPM git package; **Protocol
   dropdown** on `TezManager` to switch the realtime transport between raw
   UDP and a WebSocket tunnel (TezBridge) without code changes;

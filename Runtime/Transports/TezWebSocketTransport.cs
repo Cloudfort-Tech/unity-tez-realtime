@@ -32,6 +32,9 @@ namespace Tez.Transports
     /// engine (set <c>WsUrl</c> per deployment, like the JS SDK's
     /// <c>bridgeUrl</c>).
     ///
+    /// Editor and native players only; WebGL players use
+    /// <see cref="TezBrowserTransport"/> instead.
+    ///
     /// Implements <see cref="ITezRepointable"/> (transparent redirect hops)
     /// and <see cref="IDisposable"/> (teardown, as the client's Disconnect
     /// path expects).
@@ -43,9 +46,6 @@ namespace Tez.Transports
 
         /// <summary>Per-frame send budget; a wedged tunnel surfaces as a send error.</summary>
         const int SendTimeoutMs = 5_000;
-
-        /// <summary>How long Repoint waits for the bridge's ack control frame.</summary>
-        const int RepointAckTimeoutMs = 3_000;
 
         /// <summary>Poll window for Receive — matches the UDP transport's 50 ms socket timeout.</summary>
         const int ReceivePollMs = 50;
@@ -221,7 +221,7 @@ namespace Tez.Transports
 
             try
             {
-                SendControl("{\"type\":\"tez:repoint\",\"addr\":\"" + addr + "\"}");
+                SendControl(TezTunnelControl.Repoint(addr));
             }
             catch (Exception e)
             {
@@ -229,9 +229,9 @@ namespace Tez.Transports
                 return;
             }
 
-            if (!TryWaitRepointAck(RepointAckTimeoutMs, out bool ok, out string error))
+            if (!TryWaitRepointAck(TezTunnelControl.RepointAckTimeoutMs, out bool ok, out string error))
             {
-                Debug.LogWarning($"[Tez] repoint to {addr}: no bridge ack within {RepointAckTimeoutMs} ms");
+                Debug.LogWarning($"[Tez] repoint to {addr}: no bridge ack within {TezTunnelControl.RepointAckTimeoutMs} ms");
                 return;
             }
             if (!ok)
@@ -388,30 +388,18 @@ namespace Tez.Transports
         {
             // Text frames are the application control channel; only the
             // bridge's repoint replies concern us. Ignore everything else.
-            if (json.IndexOf("tez:repoint", StringComparison.Ordinal) < 0)
+            if (!TezTunnelControl.TryReadRepointAck(json, out bool ok, out string error))
             {
                 return;
             }
-
-            try
+            if (ok)
             {
-                var ack = JsonUtility.FromJson<RepointAckMessage>(json);
-                if (ack != null && ack.type == "tez:repoint")
-                {
-                    if (ack.ok)
-                    {
-                        // Whatever is still queued came from the old node.
-                        while (_datagrams.TryDequeue(out _)) { }
-                    }
-                    _repointOk = ack.ok;
-                    _repointError = ack.error;
-                    _repointAck.Set();
-                }
+                // Whatever is still queued came from the old node.
+                while (_datagrams.TryDequeue(out _)) { }
             }
-            catch (Exception e)
-            {
-                Debug.LogWarning($"[Tez] unreadable repoint control frame: {e.Message}");
-            }
+            _repointOk = ok;
+            _repointError = error;
+            _repointAck.Set();
         }
 
         void Fail(string message)
@@ -422,15 +410,6 @@ namespace Tez.Transports
             }
             Volatile.Write(ref _fault, message);
             _open = false;
-        }
-
-        [Serializable]
-        sealed class RepointAckMessage
-        {
-            public string type;
-            public string addr;
-            public bool ok;
-            public string error;
         }
     }
 }

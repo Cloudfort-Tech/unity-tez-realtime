@@ -10,7 +10,8 @@ namespace Tez
         /// <summary>
         /// Raw UDP datagrams straight to <see cref="TezClientConfig.Host"/>:
         /// <see cref="TezClientConfig.Port"/>. The default; works on every
-        /// native platform but needs UDP to be reachable.
+        /// native platform but needs UDP to be reachable. Browsers have no
+        /// UDP: WebGL players use <see cref="WebSocket"/> regardless.
         /// </summary>
         Udp = 0,
 

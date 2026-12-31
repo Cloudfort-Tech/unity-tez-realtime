@@ -1,8 +1,6 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
-using System.IO;
-using System.Net.WebSockets;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -18,10 +16,10 @@ namespace Tez.Channels
     /// and dispatches server-pushed events — with auto-reconnection and
     /// exponential backoff.
     ///
-    /// Threading model: a background task owns the WebSocket receive loop;
+    /// Threading model: an async loop receives from the WebSocket;
     /// received frames are queued and dispatched on the main thread via
     /// <see cref="Pump"/> (call once per frame from Update). Sends are
-    /// thread-safe (guarded by a lock on the WebSocket).
+    /// thread-safe (guarded by a lock on the socket).
     ///
     /// Protocol: speaks the tez-channels v1 JSON wire format
     /// (welcome / subscribe / subscribed / event / ping / pong / error).
@@ -47,10 +45,9 @@ namespace Tez.Channels
             = new Dictionary<string, Dictionary<string, Action<string>>>();
         // channel → user_ids currently on it, fed by the presence frames only.
         readonly Dictionary<string, HashSet<string>> _presenceMembers = new Dictionary<string, HashSet<string>>();
-        readonly object _sendLock = new object();
 
         Func<string, string, Task<string>> _authProvider;
-        ClientWebSocket _ws;
+        TezChannelsSocket _ws;
         CancellationTokenSource _cts;
         volatile bool _connected;
         volatile bool _disposing;
@@ -63,7 +60,7 @@ namespace Tez.Channels
         // ── public surface ────────────────────────────────────────────
 
         /// <summary>True when the WebSocket is open.</summary>
-        public bool IsConnected => _connected && _ws != null && _ws.State == WebSocketState.Open;
+        public bool IsConnected => _connected && _ws != null && _ws.IsOpen;
 
         /// <summary>True when connected AND the welcome (socket_id) has been received.</summary>
         public bool IsReady => IsConnected && !string.IsNullOrEmpty(_socketId);
@@ -168,18 +165,7 @@ namespace Tez.Channels
 
             var ws = _ws;
             _ws = null;
-            if (ws != null)
-            {
-                try
-                {
-                    if (ws.State == WebSocketState.Open)
-                    {
-                        ws.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "client disconnect",
-                            CancellationToken.None).Wait(TimeSpan.FromSeconds(1));
-                    }
-                }
-                catch { }
-            }
+            ws?.Close();
             // After the close frame: cancelling a pending receive aborts the socket.
             _cts?.Cancel();
             try { ws?.Dispose(); } catch { }
@@ -265,7 +251,7 @@ namespace Tez.Channels
                     if (attempt < 2)
                     {
                         Log($"Auth attempt {attempt + 1} failed for {channel}, retrying in 2s...");
-                        await Task.Delay(2000);
+                        await TezChannelsSocket.Delay(2f);
                         if (!StillWanted(channel, socketId)) return;
                     }
                 }
@@ -417,7 +403,7 @@ namespace Tez.Channels
         /// <summary>Dial once and start receiving. Returns the error, or null on success.</summary>
         async Task<string> TryOpen()
         {
-            var ws = new ClientWebSocket();
+            var ws = TezChannelsSocket.Create();
             var cts = new CancellationTokenSource();
             try
             {
@@ -429,7 +415,7 @@ namespace Tez.Channels
                 _socketId = null;
 
                 Log("Connecting...");
-                await ws.ConnectAsync(new Uri(_config.Endpoint), cts.Token);
+                await ws.Connect(_config.Endpoint, cts.Token);
                 if (_disposing)
                 {
                     ws.Dispose();
@@ -448,39 +434,22 @@ namespace Tez.Channels
             }
         }
 
-        async Task ReceiveLoop(ClientWebSocket ws, CancellationToken ct)
+        async Task ReceiveLoop(TezChannelsSocket ws, CancellationToken ct)
         {
-            var buffer = new byte[16384];
-            string reason = "connection lost";
+            string reason;
 
             try
             {
-                using (var frame = new MemoryStream())
+                while (true)
                 {
-                    while (ws.State == WebSocketState.Open)
+                    string message = await ws.Receive(ct);
+                    if (message == null) break;
+                    _mainThreadCallbacks.Enqueue(() =>
                     {
-                        // Decode only the whole message: a character may span two reads.
-                        frame.SetLength(0);
-                        WebSocketReceiveResult result;
-                        do
-                        {
-                            result = await ws.ReceiveAsync(new ArraySegment<byte>(buffer), ct);
-                            frame.Write(buffer, 0, result.Count);
-                        } while (!result.EndOfMessage);
-
-                        if (result.MessageType == WebSocketMessageType.Close)
-                        {
-                            reason = "closed by server";
-                            break;
-                        }
-
-                        string message = Encoding.UTF8.GetString(frame.GetBuffer(), 0, (int)frame.Length);
-                        _mainThreadCallbacks.Enqueue(() =>
-                        {
-                            if (_ws == ws) HandleMessage(message);
-                        });
-                    }
+                        if (_ws == ws) HandleMessage(message);
+                    });
                 }
+                reason = "closed by server";
             }
             catch (Exception e)
             {
@@ -532,7 +501,7 @@ namespace Tez.Channels
                     _config.ReconnectMaxDelaySec);
 
                 Log($"Reconnecting in {delay:F1}s (attempt {attempt}/{_config.MaxReconnectAttempts})...");
-                await Task.Delay(TimeSpan.FromSeconds(delay));
+                await TezChannelsSocket.Delay(delay);
                 if (session != _session) return;
 
                 string error = await TryOpen();
@@ -728,7 +697,7 @@ namespace Tez.Channels
         void Send(Dictionary<string, object> frame)
         {
             var ws = _ws;
-            if (ws == null || ws.State != WebSocketState.Open)
+            if (ws == null || !ws.IsOpen)
             {
                 LogError($"Cannot send {frame["type"]}: WebSocket not open");
                 return;
@@ -736,12 +705,7 @@ namespace Tez.Channels
 
             try
             {
-                byte[] bytes = Encoding.UTF8.GetBytes(TezJson.Serialize(frame));
-                lock (_sendLock)
-                {
-                    ws.SendAsync(new ArraySegment<byte>(bytes), WebSocketMessageType.Text,
-                        true, CancellationToken.None).GetAwaiter().GetResult();
-                }
+                ws.Send(TezJson.Serialize(frame));
                 // Never log the frame itself: subscribe frames carry grants.
                 frame.TryGetValue("channel", out object channel);
                 Log($"Sent {frame["type"]} {channel}");

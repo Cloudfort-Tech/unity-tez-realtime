@@ -100,10 +100,6 @@ namespace Tez.Channels
         /// <summary>Create a fresh channels client and start connecting. Any previous client is disposed first.</summary>
         public TezChannelsClient Connect()
         {
-#if UNITY_WEBGL && !UNITY_EDITOR
-            Debug.LogError("[TezChannels] WebGL builds are not supported: this SDK needs System.Net sockets, which browsers do not offer. Use the Tez JS SDK in the page instead.");
-            return null;
-#else
             if (Client != null)
             {
                 Client.Dispose();
@@ -121,7 +117,6 @@ namespace Tez.Channels
             ClientCreated?.Invoke(Client);
             _ = Client.Connect();
             return Client;
-#endif
         }
 
         /// <summary>Tear down the current client.</summary>

@@ -25,7 +25,7 @@ namespace Tez
         [Tooltip("Tez engine UDP port (default engine bind is 9000).")]
         public int Port = 9000;
 
-        [Tooltip("Realtime transport. Udp: raw datagrams to Host:Port (needs UDP to be reachable). WebSocket: same datagrams tunnelled through a TezBridge over TCP, for networks that block UDP. WebGL is not supported by either.")]
+        [Tooltip("Realtime transport. Udp: raw datagrams to Host:Port (needs UDP to be reachable). WebSocket: same datagrams tunnelled through a TezBridge over TCP, for networks that block UDP. WebGL builds always use WebSocket.")]
         [SerializeField] private TezProtocol protocol = TezProtocol.Udp;
 
         [Tooltip("TezBridge endpoint used with the WebSocket protocol (ws:// or wss:// URL, path /tez).")]
@@ -99,11 +99,6 @@ namespace Tez
         /// <summary>Create a fresh client and start connecting. Any previous client is disposed first.</summary>
         public TezClient Connect()
         {
-#if UNITY_WEBGL && !UNITY_EDITOR
-            Debug.LogError("[Tez] WebGL builds are not supported: this SDK needs threads and System.Net sockets, which browsers do not offer. Use the Tez JS SDK in the page instead.");
-            return null;
-#else
-
             if (Client != null)
             {
                 Client.Dispose();
@@ -139,7 +134,6 @@ namespace Tez
             ClientCreated?.Invoke(Client);
             Client.Connect();
             return Client;
-#endif
         }
 
         /// <summary>Tear down the current client (its Disconnected event fires before this returns).</summary>
