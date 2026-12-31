@@ -10,15 +10,15 @@ namespace Tez
         /// <summary>
         /// Raw UDP datagrams straight to <see cref="TezClientConfig.Host"/>:
         /// <see cref="TezClientConfig.Port"/>. The default; works on every
-        /// native platform but not in browsers (WebGL cannot open UDP
-        /// sockets).
+        /// native platform but needs UDP to be reachable. Browsers have no
+        /// UDP: WebGL players use <see cref="WebSocket"/> regardless.
         /// </summary>
         Udp = 0,
 
         /// <summary>
         /// The same raw Tez datagrams tunnelled one-per-binary-frame over a
-        /// WebSocket connection to a TezBridge (TCP). Required for WebGL /
-        /// browser builds; the endpoint is
+        /// WebSocket connection to a TezBridge (TCP). For networks that
+        /// block UDP; the endpoint is
         /// <see cref="TezClientConfig.WsUrl"/>.
         /// </summary>
         WebSocket = 1,

@@ -19,6 +19,7 @@ namespace Tez.Transports
         const int SioUdpConnreset = unchecked((int)0x9800000C);
 
         Socket _socket;
+        volatile bool _disposed;
 
         public void Open(string host, int port)
         {
@@ -39,6 +40,11 @@ namespace Tez.Transports
             _socket.ReceiveTimeout = 50;
             _socket.SendTimeout = 1000;
             _socket.Connect(picked, port);
+            if (_disposed)
+            {
+                Dispose(); // closed while the name was being resolved
+                throw new ObjectDisposedException(nameof(TezUdpTransport));
+            }
         }
 
         static IPAddress Resolve(string host)
@@ -90,6 +96,7 @@ namespace Tez.Transports
 
         public void Dispose()
         {
+            _disposed = true;
             try
             {
                 _socket?.Close();

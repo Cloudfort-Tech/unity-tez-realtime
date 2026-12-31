@@ -1,19 +1,31 @@
 namespace Tez.Protocol
 {
     /// <summary>
-    /// Client-side tracker for reliable server->peer packets — an exact port
-    /// of tez-core's AckTracker. Accumulates what has been received and
+    /// Client-side tracker for reliable server->peer packets, based on
+    /// tez-core's AckTracker. Accumulates what has been received and
     /// produces cumulative acks: (highestSeq, bitmask) where bit i covers
     /// highestSeq - i.
     /// </summary>
     public sealed class TezAckTracker
     {
+        /// <summary>How many recent sequence numbers are remembered for dedupe.</summary>
+        const uint SeenSlots = 1024;
+
         uint _highest;
         uint _mask;
+        readonly uint[] _seen = new uint[SeenSlots]; // slot seq % SeenSlots holds the last seq seen there (0 = none)
 
-        /// <summary>Record reception of a reliable packet with the given sequence number.</summary>
-        public void Observe(uint seq)
+        /// <summary>
+        /// Record reception of a reliable packet with the given sequence
+        /// number. Returns false when it was already received: the server
+        /// resends until it sees our ack, so such a packet must be acked
+        /// again but not delivered again.
+        /// </summary>
+        public bool Observe(uint seq)
         {
+            bool fresh = _seen[seq % SeenSlots] != seq;
+            _seen[seq % SeenSlots] = seq;
+
             if (_mask == 0)
             {
                 _highest = seq;
@@ -35,6 +47,26 @@ namespace Tez.Protocol
                     _mask |= 1u << (int)d;
                 }
             }
+            return fresh;
+        }
+
+        /// <summary>Forget everything: a Welcome restarts the server's sequence space.</summary>
+        public void Reset()
+        {
+            _highest = 0;
+            _mask = 0;
+            System.Array.Clear(_seen, 0, _seen.Length);
+        }
+
+        /// <summary>
+        /// The ack to send for a packet just observed. One too old for the
+        /// bitmask is acked on its own, or the server would never see it acked.
+        /// </summary>
+        public void GetAck(uint received, out uint seq, out uint bitmask)
+        {
+            bool tooOld = received < _highest && _highest - received >= TezWire.AckWindow;
+            seq = tooOld ? received : _highest;
+            bitmask = tooOld ? 1 : _mask;
         }
 
         /// <summary>The ack to send, if any reliable packet has been observed.</summary>

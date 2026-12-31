@@ -16,6 +16,8 @@ namespace Tez.Channels
     {
         public readonly string Channel;
         public readonly string EventName;
+
+        /// <summary>The event's data: the text itself when it is a JSON string, raw JSON otherwise.</summary>
         public readonly string Data;
 
         public TezChannelsEventArgs(string channel, string eventName, string data)

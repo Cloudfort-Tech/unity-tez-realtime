@@ -41,14 +41,19 @@ namespace Tez
     /// - Reliable server packets are acked immediately (cumulative bitmask),
     ///   stopping the server's 200 ms retransmission loop.
     /// - Pings flow every ~2 s; the server evicts peers silent for 10 s.
+    /// - Reliable client messages are resent (after 200 ms, or two round
+    ///   trips on slow links) until the server
+    ///   acks them; a server packet received twice is delivered once.
     /// - JoinRoom retries on timeout (the server only rejects full rooms,
     ///   and re-joining as an existing member is idempotent).
     ///
     /// Threading model: a dedicated network thread owns the transport and
     /// the decode path; <see cref="Pump"/> must be called on the main
-    /// thread every frame to apply snapshots and dispatch events. The hot
-    /// path is allocation-free (pooled event and snapshot records, reused
-    /// decode buffers).
+    /// thread every frame to apply snapshots and dispatch events. In WebGL
+    /// players, which have no threads, Pump does the network work too (see
+    /// <see cref="ITezPolledTransport"/>). Input and
+    /// snapshots are allocation-free (pooled event and snapshot records,
+    /// reused decode buffers).
     ///
     /// The client is transport-agnostic (see <see cref="ITezTransport"/>)
     /// and game-agnostic: the authoritative state model is the engine's
@@ -105,10 +110,20 @@ namespace Tez
             internal int DataLen;
         }
 
+        /// <summary>A reliable message kept until the server acks it.</summary>
+        sealed class PendingReliable
+        {
+            internal byte[] Data;
+            internal double SentAt;
+            internal int Retries;
+            internal bool RoomRequest; // JoinRoom/LeaveRoom: only the newest may be resent
+        }
+
         // ── fields ────────────────────────────────────────────────────────
 
         readonly TezClientConfig _config;
         readonly ITezTransport _transport;
+        readonly ITezPolledTransport _polled; // _transport, if Pump does the network work; else null
         readonly Stopwatch _clock = Stopwatch.StartNew();
         readonly ConcurrentQueue<TezEventRecord> _events = new ConcurrentQueue<TezEventRecord>();
         readonly object _recordPoolLock = new object();
@@ -117,9 +132,12 @@ namespace Tez
         readonly Stack<TezSnapshotData> _snapshotPool = new Stack<TezSnapshotData>(16);
 
         readonly TezAckTracker _ackTracker = new TezAckTracker();
-        readonly byte[] _recvBuf = new byte[2048];
+        readonly byte[] _recvBuf = new byte[65536]; // snapshots of large rooms exceed one MTU
+        TezMessage _recvMsg; // reused, like _recvBuf
         readonly byte[] _sendBuf = new byte[TezWire.MaxPacketSize];
         readonly object _sendLock = new object();
+        readonly Dictionary<uint, PendingReliable> _pending = new Dictionary<uint, PendingReliable>(); // guarded by _sendLock
+        readonly List<uint> _pendingDone = new List<uint>(); // scratch, guarded by _sendLock
 
         Thread _thread;
         volatile bool _running;
@@ -128,18 +146,24 @@ namespace Tez
         // Network-thread-owned timing (monotonic seconds since construction).
         double _connectStartedAt;
         double _helloSentAt = -1;
-        double _joinSentAt = -1;
+        double _firstHelloAt = -1; // -1 = no unanswered Hello
+        double _resendRtt; // round trip that resends allow for; rises at once, falls slowly
         double _lastServerPacketAt;
         double _lastPingSentAt = -1;
+        int _redirects;
+
+        // Room membership: touched by the network thread and by JoinRoom/LeaveRoom.
+        readonly object _roomLock = new object();
+        double _joinSentAt = -1; // > 0 while a join is unanswered
         int _joinAttempts;
-        string _pendingRoomName;
-        volatile bool _joinRequestPending;
+        string _pendingRoomName; // room we want to be in (kept for redirects)
+        bool _joinRequestPending;
         uint _joinedRoomId;
         string _joinedRoomName;
 
         int _reliableSeq; // Interlocked; client->server reliable counter (starts at 1)
         float _rttSec;
-        double _lastPumpAt;
+        double _lastReconcileAt;
 
         long _packetsIn;
         long _packetsOut;
@@ -161,7 +185,17 @@ namespace Tez
         /// <summary>Monotonic seconds since client construction; the timeline snapshots and interpolation use.</summary>
         public double NetworkTime => _clock.Elapsed.TotalSeconds;
 
-        public TezClientState State => (TezClientState)_state;
+        public TezClientState State => (TezClientState)Volatile.Read(ref _state);
+
+        bool IsOnline
+        {
+            get
+            {
+                var state = State;
+                return state == TezClientState.Connected || state == TezClientState.JoinedRoom;
+            }
+        }
+
         public uint PeerId { get; private set; }
         public byte TickRate { get; private set; }
         public uint RoomId => _joinedRoomId;
@@ -240,17 +274,33 @@ namespace Tez
         /// is null the default is picked from <see cref="TezClientConfig.Protocol"/>:
         /// <see cref="TezUdpTransport"/> (default) or
         /// <see cref="TezWebSocketTransport"/> over
-        /// <see cref="TezClientConfig.WsUrl"/>. An explicit transport always wins.
+        /// <see cref="TezClientConfig.WsUrl"/>; in a WebGL player it is always
+        /// <see cref="TezBrowserTransport"/> over that URL. An explicit
+        /// transport always wins.
         /// </summary>
         public TezClient(TezClientConfig config, ITezTransport transport = null)
         {
             _config = config ?? throw new ArgumentNullException(nameof(config));
-            _transport = transport ?? (config.Protocol == TezProtocol.WebSocket
-                ? new TezWebSocketTransport(config.WsUrl)
-                : (ITezTransport)new TezUdpTransport());
+            _transport = transport ?? CreateTransport(config);
+            _polled = _transport as ITezPolledTransport;
         }
 
-        /// <summary>Open the transport and start the network thread.</summary>
+        static ITezTransport CreateTransport(TezClientConfig config)
+        {
+#if UNITY_WEBGL && !UNITY_EDITOR
+            if (config.Protocol != TezProtocol.WebSocket)
+            {
+                Debug.LogWarning($"[Tez] Browsers have no UDP; connecting through the bridge at {config.WsUrl} instead.");
+            }
+            return new TezBrowserTransport(config.WsUrl);
+#else
+            return config.Protocol == TezProtocol.WebSocket
+                ? new TezWebSocketTransport(config.WsUrl)
+                : (ITezTransport)new TezUdpTransport();
+#endif
+        }
+
+        /// <summary>Open the transport and start the network thread, if the transport uses one.</summary>
         public void Connect()
         {
             if (State != TezClientState.Idle)
@@ -262,7 +312,13 @@ namespace Tez
             _running = true;
             _connectStartedAt = _clock.Elapsed.TotalSeconds;
             _lastServerPacketAt = _connectStartedAt;
-            _pendingRoomName = _config.Room;
+            _pendingRoomName = string.IsNullOrEmpty(_config.Room) ? null : _config.Room;
+
+            if (_polled != null)
+            {
+                OpenTransport();
+                return;
+            }
 
             _thread = new Thread(NetworkLoop)
             {
@@ -279,43 +335,40 @@ namespace Tez
         /// </summary>
         public void Pump()
         {
-            double now = NetworkTime;
-            float dt = now - _lastPumpAt > 0.0 ? (float)(now - _lastPumpAt) : 0f;
-            _lastPumpAt = now;
-
+            if (_polled != null && _running)
+            {
+                PollNetwork();
+            }
             while (_events.TryDequeue(out var rec))
             {
-                Dispatch(rec, dt);
+                Dispatch(rec);
                 ReturnRecord(rec);
             }
         }
 
-        void Dispatch(TezEventRecord rec, float dt)
+        void Dispatch(TezEventRecord rec)
         {
             switch (rec.Type)
             {
                 case TezEventType.Connected:
+                    World.Clear(); // players of an earlier session
                     Connected?.Invoke(new TezConnectedEventArgs(rec.PeerId, unchecked((byte)rec.Kind)));
                     break;
 
                 case TezEventType.JoinSucceeded:
-                    _joinedRoomId = rec.RoomId;
-                    _joinedRoomName = rec.Text;
                     World.Clear();
-                    SetState(TezClientState.JoinedRoom);
+                    // The network thread may have moved on (redirect, disconnect).
+                    Interlocked.CompareExchange(ref _state, (int)TezClientState.JoinedRoom, (int)TezClientState.Connected);
                     JoinSucceeded?.Invoke(new TezRoomEventArgs(rec.RoomId, rec.Text));
                     break;
 
                 case TezEventType.JoinFailed:
-                    _pendingRoomName = null;
                     JoinFailed?.Invoke(new TezRoomEventArgs(0, rec.Text));
                     break;
 
                 case TezEventType.LeftRoom:
-                    _joinedRoomId = 0;
-                    _joinedRoomName = null;
                     World.Clear();
-                    SetState(TezClientState.Connected);
+                    Interlocked.CompareExchange(ref _state, (int)TezClientState.Connected, (int)TezClientState.JoinedRoom);
                     LeftRoom?.Invoke(new TezRoomEventArgs(rec.RoomId, rec.Text));
                     break;
 
@@ -373,6 +426,9 @@ namespace Tez
                     var self = World.GetView(PeerId);
                     if (self != null)
                     {
+                        // Time between the snapshots, not between frames.
+                        float dt = (float)Math.Max(0.0, snap.ReceiveTime - _lastReconcileAt);
+                        _lastReconcileAt = snap.ReceiveTime;
                         Predictor.Reconcile(self.Position, self.Facing, dt);
                     }
 
@@ -440,7 +496,7 @@ namespace Tez
         /// </summary>
         public void SendInput(Vector2 vel, float facing)
         {
-            if (State < TezClientState.Connected)
+            if (!IsOnline)
             {
                 return;
             }
@@ -451,42 +507,63 @@ namespace Tez
             SendEncoded(ref m, 0);
         }
 
-        /// <summary>Join (or create) a room by name. Retries on timeout; fires JoinSucceeded or JoinFailed.</summary>
+        /// <summary>
+        /// Join (or create) a room by name. Retries on timeout; fires
+        /// JoinSucceeded or JoinFailed. After a failed switch the client is
+        /// still in its previous room.
+        /// </summary>
         public void JoinRoom(string name)
         {
-            if (State < TezClientState.Connected)
+            if (!IsOnline || string.IsNullOrEmpty(name))
             {
                 return;
             }
-            // The actual send happens on the network thread (join watchdog
-            // state stays single-threaded); reference writes are atomic.
-            _pendingRoomName = name;
-            _joinRequestPending = true;
+            // The actual send happens on the network thread's next pass.
+            lock (_roomLock)
+            {
+                _pendingRoomName = name;
+                _joinRequestPending = true;
+            }
         }
 
         /// <summary>Leave the current room.</summary>
         public void LeaveRoom()
         {
-            if (State < TezClientState.Connected || _joinedRoomId == 0)
+            if (!IsOnline)
             {
                 return;
             }
-            var m = default(TezMessage);
-            m.Kind = TezMsgKind.LeaveRoom;
-            SendEncoded(ref m, NextReliableSeq());
+            lock (_roomLock)
+            {
+                bool joining = _joinRequestPending || _joinSentAt > 0;
+                if (_joinedRoomId == 0 && !joining)
+                {
+                    return;
+                }
+                var m = default(TezMessage);
+                m.Kind = TezMsgKind.LeaveRoom;
+                SendEncoded(ref m, NextReliableSeq());
 
-            var rec = TakeRecord();
-            rec.Type = TezEventType.LeftRoom;
-            rec.RoomId = _joinedRoomId;
-            rec.Text = _joinedRoomName;
-            _events.Enqueue(rec);
-            _pendingRoomName = null;
+                if (_joinedRoomId != 0)
+                {
+                    var rec = TakeRecord();
+                    rec.Type = TezEventType.LeftRoom;
+                    rec.RoomId = _joinedRoomId;
+                    rec.Text = _joinedRoomName;
+                    _events.Enqueue(rec);
+                }
+                _joinedRoomId = 0;
+                _joinedRoomName = null;
+                _pendingRoomName = null;
+                _joinRequestPending = false;
+                _joinSentAt = -1;
+            }
         }
 
         /// <summary>Send a reliable gameplay action (fire, cast, interact...). Actions are relayed to the room except to this peer.</summary>
         public void SendAction(ushort kind, uint target)
         {
-            if (State < TezClientState.JoinedRoom)
+            if (State != TezClientState.JoinedRoom)
             {
                 return;
             }
@@ -500,7 +577,7 @@ namespace Tez
         /// <summary>Send a chat message. Relay excludes this peer — echo locally if the UI should show own messages.</summary>
         public void SendChat(string text)
         {
-            if (State < TezClientState.JoinedRoom)
+            if (State != TezClientState.JoinedRoom)
             {
                 return;
             }
@@ -518,7 +595,7 @@ namespace Tez
         /// </summary>
         public void SendCustom(ushort kind, byte[] data, int length)
         {
-            if (State < TezClientState.JoinedRoom)
+            if (State != TezClientState.JoinedRoom)
             {
                 return;
             }
@@ -531,52 +608,84 @@ namespace Tez
         }
 
         /// <summary>
-        /// Send a reliable JSON-serializable data payload. Convenience wrapper
-        /// around SendCustom that serializes the dictionary to JSON. Compatible
-        /// with the JS SDK's sendData method.
+        /// Send a reliable JSON data payload. Convenience wrapper around
+        /// SendCustom that serializes the dictionary: strings, numbers,
+        /// booleans, null, nested dictionaries, lists and types JsonUtility
+        /// can serialize. Compatible with the JS SDK's sendData method.
         /// </summary>
         public void SendData(System.Collections.Generic.IDictionary<string, object> data)
         {
-            if (State < TezClientState.JoinedRoom)
+            if (State != TezClientState.JoinedRoom)
             {
                 return;
             }
-            // Simple JSON serialization for dictionaries
-            var sb = new System.Text.StringBuilder();
-            sb.Append("{");
-            bool first = true;
-            foreach (var kvp in data)
-            {
-                if (!first) sb.Append(",");
-                first = false;
-                sb.Append($"\"{kvp.Key}\":");
-                if (kvp.Value is string s)
-                    sb.Append($"\"{s}\"");
-                else if (kvp.Value is bool b)
-                    sb.Append(b ? "true" : "false");
-                else if (kvp.Value != null)
-                    sb.Append(kvp.Value.ToString());
-                else
-                    sb.Append("null");
-            }
-            sb.Append("}");
-            byte[] bytes = System.Text.Encoding.UTF8.GetBytes(sb.ToString());
+            byte[] bytes = System.Text.Encoding.UTF8.GetBytes(TezJson.Serialize(data));
             SendCustom(0, bytes, bytes.Length);
         }
 
         // ── network thread ───────────────────────────────────────────────
 
-        void NetworkLoop()
+        bool OpenTransport()
         {
-            var msg = default(TezMessage);
             try
             {
                 _transport.Open(_config.Host, _config.Port);
-                SendHello();
+                BeginHandshake();
+                return true;
             }
             catch (Exception e)
             {
                 EnqueueDisconnected(TezDisconnectReason.TransportError, e.Message);
+                return false;
+            }
+        }
+
+        /// <summary>Send the first Hello now, or leave it to RunTimers when a polled transport is not ready yet.</summary>
+        void BeginHandshake()
+        {
+            _firstHelloAt = -1;
+            if (_polled == null || _polled.IsReady)
+            {
+                SendHello();
+            }
+            else
+            {
+                _helloSentAt = double.NegativeInfinity;
+            }
+        }
+
+        /// <summary>One pass of the network work on the main thread, for polled transports.</summary>
+        void PollNetwork()
+        {
+            // The cap keeps a flood from freezing the frame; the rest waits for the next one.
+            for (int budget = 1024; budget > 0 && _running; budget--)
+            {
+                int n;
+                try
+                {
+                    n = _transport.Receive(_recvBuf);
+                }
+                catch (Exception e)
+                {
+                    EnqueueDisconnected(TezDisconnectReason.TransportError, e.Message);
+                    return;
+                }
+                if (n == 0)
+                {
+                    break;
+                }
+                HandlePacket(n, _clock.Elapsed.TotalSeconds);
+            }
+            if (_running)
+            {
+                RunTimers(_clock.Elapsed.TotalSeconds);
+            }
+        }
+
+        void NetworkLoop()
+        {
+            if (!OpenTransport())
+            {
                 return;
             }
 
@@ -599,90 +708,147 @@ namespace Tez
 
                 double now = _clock.Elapsed.TotalSeconds;
 
-                if (n == 0)
+                if (n > 0)
                 {
-                    RunTimers(now);
-                    continue;
+                    HandlePacket(n, now);
                 }
-
-                Interlocked.Increment(ref _packetsIn);
-                Interlocked.Add(ref _bytesIn, n);
-
-                var err = TezCodec.Decode(_recvBuf, n, ref msg);
-                if (err != TezDecodeError.None)
-                {
-                    Interlocked.Increment(ref _decodeErrors);
-                    continue;
-                }
-                _lastServerPacketAt = now;
-
-                if (msg.Seq != 0)
-                {
-                    _ackTracker.Observe(msg.Seq);
-                    SendAck();
-                }
-
-                switch (msg.Kind)
-                {
-                    case TezMsgKind.Welcome:
-                        HandleWelcome(ref msg, now);
-                        break;
-
-                    case TezMsgKind.RoomJoined:
-                        HandleRoomJoined(ref msg);
-                        break;
-
-                    case TezMsgKind.StateDelta:
-                        EnqueueSnapshot(ref msg, now);
-                        break;
-
-                    case TezMsgKind.Event:
-                        HandleEvent(ref msg);
-                        break;
-
-                    case TezMsgKind.RoomRedirect:
-                        HandleRoomRedirect(ref msg);
-                        break;
-
-                    case TezMsgKind.Pong:
-                        Volatile.Write(ref _rttSec, (float)((now * 1_000_000.0 - msg.PingToken) / 1_000_000.0));
-                        break;
-
-                    case TezMsgKind.Ack:
-                        // Informational: the server acked one of our reliable
-                        // sends. No client-side retransmission in v1 (the
-                        // reference client behaves the same).
-                        break;
-                }
-
                 RunTimers(now);
+            }
+        }
+
+        void HandlePacket(int n, double now)
+        {
+            Interlocked.Increment(ref _packetsIn);
+            Interlocked.Add(ref _bytesIn, n);
+
+            var err = TezCodec.Decode(_recvBuf, n, ref _recvMsg);
+            ref TezMessage msg = ref _recvMsg;
+            if (err != TezDecodeError.None)
+            {
+                Interlocked.Increment(ref _decodeErrors);
+                return;
+            }
+            _lastServerPacketAt = now;
+
+            if (msg.Kind == TezMsgKind.Welcome && !(IsOnline && msg.PeerId == PeerId))
+            {
+                _ackTracker.Reset(); // a new session restarts the server's sequence space
+            }
+            if (msg.Seq != 0)
+            {
+                bool fresh = _ackTracker.Observe(msg.Seq);
+                SendAck(msg.Seq);
+                if (!fresh)
+                {
+                    return; // resent packet, already delivered
+                }
+            }
+
+            switch (msg.Kind)
+            {
+                case TezMsgKind.Welcome:
+                    HandleWelcome(ref msg, now);
+                    break;
+
+                case TezMsgKind.RoomJoined:
+                    HandleRoomJoined(ref msg);
+                    break;
+
+                case TezMsgKind.StateDelta:
+                    EnqueueSnapshot(ref msg, now);
+                    break;
+
+                case TezMsgKind.Event:
+                    HandleEvent(ref msg);
+                    break;
+
+                case TezMsgKind.RoomRedirect:
+                    HandleRoomRedirect(ref msg);
+                    break;
+
+                case TezMsgKind.Pong:
+                    double rtt = (now * 1_000_000.0 - msg.PingToken) / 1_000_000.0;
+                    Volatile.Write(ref _rttSec, (float)rtt);
+                    _resendRtt = Math.Max(rtt, _resendRtt * 0.7);
+                    break;
+
+                case TezMsgKind.Ack:
+                    ForgetAcked(msg.AckSeq, msg.AckBitmask);
+                    break;
             }
         }
 
         void HandleWelcome(ref TezMessage msg, double now)
         {
+            if (IsOnline)
+            {
+                if (msg.PeerId != PeerId)
+                {
+                    AdoptNewSession(msg.PeerId, msg.TickRate);
+                }
+                return;
+            }
             if (State != TezClientState.Connecting)
             {
-                return; // Re-handshake echoes: keep the first assignment.
+                return;
             }
 
+            // Includes any lost Hello, so it can be far too long: capped until the first Pong.
+            if (_firstHelloAt >= 0)
+            {
+                _resendRtt = Math.Min(now - _firstHelloAt, 1.0);
+            }
+            _firstHelloAt = -1;
             PeerId = msg.PeerId;
             TickRate = msg.TickRate;
             _lastServerPacketAt = now;
             SetState(TezClientState.Connected);
 
-            var rec = TakeRecord();
-            rec.Type = TezEventType.Connected;
-            rec.PeerId = msg.PeerId;
-            rec.Kind = msg.TickRate;
-            _events.Enqueue(rec);
+            EnqueueConnected();
             Log($"connected as peer {PeerId} (tick rate {TickRate}/s)");
 
-            // Auto-join stays on the network thread so join watchdog state
-            // is single-threaded.
-            if (_pendingRoomName != null)
+            ForgetPending(roomRequestsOnly: false); // meant for an earlier session
+            lock (_roomLock)
             {
-                SendJoin();
+                _joinRequestPending = false;
+                _joinAttempts = 0;
+                if (_pendingRoomName != null)
+                {
+                    SendJoin();
+                }
+            }
+        }
+
+        void EnqueueConnected()
+        {
+            var rec = TakeRecord();
+            rec.Type = TezEventType.Connected;
+            rec.PeerId = PeerId;
+            rec.Kind = TickRate;
+            _events.Enqueue(rec);
+        }
+
+        /// <summary>
+        /// A retried Hello that reached the server late replaced our session:
+        /// only the newest peer id is alive, and it is in no room unless a
+        /// JoinRoom is still on its way.
+        /// </summary>
+        void AdoptNewSession(uint peerId, byte tickRate)
+        {
+            Log($"session replaced: peer {PeerId} is now {peerId}");
+            PeerId = peerId;
+            TickRate = tickRate;
+            SetState(TezClientState.Connected);
+            EnqueueConnected();
+            lock (_roomLock)
+            {
+                _joinedRoomId = 0;
+                _joinedRoomName = null;
+                if (_pendingRoomName != null && _joinSentAt <= 0 && !_joinRequestPending)
+                {
+                    _joinAttempts = 0;
+                    SendJoin();
+                }
             }
         }
 
@@ -694,15 +860,28 @@ namespace Tez
             // lag arbitrarily (e.g. a stalled player loop). Without this,
             // the watchdog keeps re-sending JoinRoom for an already-confirmed
             // join and the peer ping-pongs join/left in the room.
-            _joinedRoomId = msg.Room;
+            lock (_roomLock)
+            {
+                if (_joinSentAt <= 0)
+                {
+                    return; // echo of a retried JoinRoom, or we left meanwhile
+                }
+                _joinSentAt = -1;
+                _joinAttempts = 0;
+                _redirects = 0;
+                _joinedRoomId = msg.Room;
+                if (!_joinRequestPending)
+                {
+                    _joinedRoomName = _pendingRoomName;
+                }
 
-            var rec = TakeRecord();
-            rec.Type = TezEventType.JoinSucceeded;
-            rec.RoomId = msg.Room;
-            rec.Text = _pendingRoomName;
-            _events.Enqueue(rec);
-            _joinAttempts = 0;
-            Log($"joined room '{_pendingRoomName}' (id {msg.Room})");
+                var rec = TakeRecord();
+                rec.Type = TezEventType.JoinSucceeded;
+                rec.RoomId = msg.Room;
+                rec.Text = _joinedRoomName;
+                _events.Enqueue(rec);
+                Log($"joined room '{_joinedRoomName}' (id {msg.Room})");
+            }
         }
 
         void HandleEvent(ref TezMessage msg)
@@ -754,8 +933,15 @@ namespace Tez
             // Cluster routing: the room lives on another node. Stop the join
             // watchdog — this node will never confirm the membership — and
             // surface the target address.
-            string roomToFollow = _pendingRoomName ?? _joinedRoomName;
-            _pendingRoomName = null;
+            string roomToFollow;
+            lock (_roomLock)
+            {
+                roomToFollow = _pendingRoomName ?? _joinedRoomName;
+                _pendingRoomName = _joinedRoomName;
+                _joinRequestPending = false;
+                _joinSentAt = -1;
+            }
+            ForgetPending(roomRequestsOnly: true);
             var rec = TakeRecord();
             rec.Type = TezEventType.RoomRedirect;
             rec.Text = msg.Text;
@@ -770,12 +956,23 @@ namespace Tez
             // only, game code decides) is unchanged.
             if (_transport is ITezRepointable repointable && TryParseAddr(msg.Text, out string host, out int port))
             {
+                if (++_redirects > _config.MaxRedirects)
+                {
+                    EnqueueDisconnected(TezDisconnectReason.TransportError,
+                        $"redirected more than {_config.MaxRedirects} times in a row");
+                    return;
+                }
                 repointable.Repoint(host, port);
-                _pendingRoomName = roomToFollow;
-                _joinedRoomId = 0;
+                ForgetPending(roomRequestsOnly: false);
+                lock (_roomLock)
+                {
+                    _pendingRoomName = roomToFollow;
+                    _joinedRoomId = 0;
+                    _joinedRoomName = null;
+                }
                 _connectStartedAt = _clock.Elapsed.TotalSeconds;
                 SetState(TezClientState.Connecting);
-                SendHello();
+                BeginHandshake();
             }
         }
 
@@ -832,12 +1029,15 @@ namespace Tez
                             $"no Welcome within {_config.HandshakeTimeoutSec:F0}s");
                         return;
                     }
-                    SendHello();
+                    if (_polled == null || _polled.IsReady)
+                    {
+                        SendHello();
+                    }
                 }
                 return;
             }
 
-            if (state < TezClientState.Connected)
+            if (!IsOnline)
             {
                 return;
             }
@@ -854,36 +1054,105 @@ namespace Tez
                 SendPing(now);
             }
 
-            // A JoinRoom API call landed since the last pass.
-            if (_joinRequestPending)
-            {
-                _joinRequestPending = false;
-                _joinAttempts = 0;
-                // Switching rooms: track the new attempt, not the room we
-                // are leaving, so the watchdog covers this join too.
-                _joinedRoomId = 0;
-                SendJoin();
-            }
+            ResendPending(now);
 
-            // Join watchdog: the server answers JoinRoom with RoomJoined,
-            // silently rejecting full rooms.
-            if (_pendingRoomName != null && _joinedRoomId == 0 && _joinSentAt > 0 &&
-                now - _joinSentAt >= _config.JoinTimeoutSec)
+            lock (_roomLock)
             {
-                _joinAttempts++;
-                if (_joinAttempts >= 3)
+                // A JoinRoom API call landed since the last pass.
+                if (_joinRequestPending)
                 {
-                    var rec = TakeRecord();
-                    rec.Type = TezEventType.JoinFailed;
-                    rec.Text = _pendingRoomName;
-                    _events.Enqueue(rec);
-                    _pendingRoomName = null;
-                }
-                else
-                {
+                    _joinRequestPending = false;
+                    _joinAttempts = 0;
                     SendJoin();
                 }
+
+                // Join watchdog: the server answers JoinRoom with RoomJoined,
+                // silently rejecting full rooms.
+                if (_joinSentAt > 0 && now - _joinSentAt >= _config.JoinTimeoutSec)
+                {
+                    _joinAttempts++;
+                    if (_joinAttempts >= 3)
+                    {
+                        var rec = TakeRecord();
+                        rec.Type = TezEventType.JoinFailed;
+                        rec.Text = _pendingRoomName;
+                        _events.Enqueue(rec);
+                        _joinSentAt = -1;
+                        _pendingRoomName = _joinedRoomName; // still in the old room, if any
+                    }
+                    else
+                    {
+                        SendJoin();
+                    }
+                }
             }
+        }
+
+        // ── reliable channel ─────────────────────────────────────────────
+
+        void ResendPending(double now)
+        {
+            // Resending before the ack can be back only sends the message twice.
+            double delay = Math.Max(_config.RetransmitIntervalSec, 2 * _resendRtt);
+            lock (_sendLock)
+            {
+                foreach (var entry in _pending)
+                {
+                    var pending = entry.Value;
+                    if (now - pending.SentAt < delay)
+                    {
+                        continue;
+                    }
+                    if (pending.Retries >= _config.MaxRetransmits)
+                    {
+                        _pendingDone.Add(entry.Key);
+                        continue;
+                    }
+                    pending.Retries++;
+                    pending.SentAt = now;
+                    Transmit(pending.Data, pending.Data.Length);
+                }
+                RemoveDone();
+            }
+        }
+
+        void ForgetAcked(uint ackSeq, uint bitmask)
+        {
+            lock (_sendLock)
+            {
+                foreach (var entry in _pending)
+                {
+                    if (TezAckTracker.IsAcked(ackSeq, bitmask, entry.Key))
+                    {
+                        _pendingDone.Add(entry.Key);
+                    }
+                }
+                RemoveDone();
+            }
+        }
+
+        void ForgetPending(bool roomRequestsOnly)
+        {
+            lock (_sendLock)
+            {
+                foreach (var entry in _pending)
+                {
+                    if (!roomRequestsOnly || entry.Value.RoomRequest)
+                    {
+                        _pendingDone.Add(entry.Key);
+                    }
+                }
+                RemoveDone();
+            }
+        }
+
+        void RemoveDone()
+        {
+            foreach (uint seq in _pendingDone)
+            {
+                _pending.Remove(seq);
+            }
+            _pendingDone.Clear();
         }
 
         void EnqueueDisconnected(TezDisconnectReason reason, string detail)
@@ -910,6 +1179,10 @@ namespace Tez
             m.TokenLength = _config.Token?.Length ?? 0;
             SendEncoded(ref m, 0);
             _helloSentAt = _clock.Elapsed.TotalSeconds;
+            if (_firstHelloAt < 0)
+            {
+                _firstHelloAt = _helloSentAt;
+            }
         }
 
         void SendPing(double now)
@@ -921,12 +1194,9 @@ namespace Tez
             _lastPingSentAt = now;
         }
 
-        void SendAck()
+        void SendAck(uint received)
         {
-            if (!_ackTracker.TryGetAck(out uint seq, out uint mask))
-            {
-                return;
-            }
+            _ackTracker.GetAck(received, out uint seq, out uint mask);
             var m = default(TezMessage);
             m.Kind = TezMsgKind.Ack;
             m.AckSeq = seq;
@@ -960,19 +1230,41 @@ namespace Tez
                 }
                 catch (Exception e)
                 {
-                    Log($"encode error: {e.Message}");
+                    Debug.LogWarning($"[Tez] {m.Kind} was not sent: {e.Message}");
                     return;
                 }
-                try
+                if (seq != 0)
                 {
-                    _transport.Send(_sendBuf, len);
-                    Interlocked.Increment(ref _packetsOut);
-                    Interlocked.Add(ref _bytesOut, len);
+                    bool roomRequest = m.Kind == TezMsgKind.JoinRoom || m.Kind == TezMsgKind.LeaveRoom;
+                    if (roomRequest)
+                    {
+                        // A lost older room request resent after this one would undo it.
+                        ForgetPending(roomRequestsOnly: true);
+                    }
+                    var copy = new byte[len];
+                    Buffer.BlockCopy(_sendBuf, 0, copy, 0, len);
+                    _pending[seq] = new PendingReliable
+                    {
+                        Data = copy,
+                        SentAt = _clock.Elapsed.TotalSeconds,
+                        RoomRequest = roomRequest,
+                    };
                 }
-                catch (Exception e)
-                {
-                    Interlocked.Increment(ref _sendErrors);
-                }
+                Transmit(_sendBuf, len);
+            }
+        }
+
+        void Transmit(byte[] data, int length)
+        {
+            try
+            {
+                _transport.Send(data, length);
+                Interlocked.Increment(ref _packetsOut);
+                Interlocked.Add(ref _bytesOut, length);
+            }
+            catch (Exception)
+            {
+                Interlocked.Increment(ref _sendErrors);
             }
         }
 

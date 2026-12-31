@@ -115,7 +115,7 @@ namespace Tez.Channels
 
             Client = new TezChannelsClient(config, AuthProvider);
             ClientCreated?.Invoke(Client);
-            Client.Connect();
+            _ = Client.Connect();
             return Client;
         }
 
